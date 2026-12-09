@@ -216,7 +216,21 @@
   #dnaRisk.md{color:#ffb020;border-color:#5a4210}
   #dnaRisk.hi{color:#ff5a5f;border-color:#5a1518;animation:dnapulse 1.2s ease-in-out infinite}
   @keyframes dnapulse{0%,100%{box-shadow:0 0 0 0 rgba(255,90,95,.45)}50%{box-shadow:0 0 0 3px rgba(255,90,95,0)}}
-  #dnaBody{padding:0 10px 7px}
+  #dnaBody{padding:0 10px 7px;position:relative}
+  /* hover zoom: a lens card with the hovered fact at reading size */
+  #dnaLens{position:absolute;z-index:30;pointer-events:none;opacity:0;transform:scale(.92);
+           transition:opacity .08s ease-out,transform .08s ease-out;background:#0d090a;
+           border:1px solid #5a1518;box-shadow:0 6px 24px rgba(0,0,0,.75),0 0 18px rgba(255,138,92,.12);
+           padding:7px 10px 8px;width:220px}
+  #dnaLens.on{opacity:1;transform:scale(1)}
+  #dnaLens .lk{font-family:'Share Tech Mono',monospace;font-size:10px;letter-spacing:2px;color:#ff8a5c}
+  #dnaLens .lv{font-size:26px;font-weight:700;line-height:1.15;margin:2px 0 3px;color:#e9ddd8}
+  #dnaLens .lv.g{color:#3ee89a}#dnaLens .lv.r{color:#ff5a5f}#dnaLens .lv.a{color:#ffb020}
+  #dnaLens .ld{font-size:11px;color:#e9ddd8;line-height:1.35}
+  #dnaLens .lt{font-size:10px;color:#8a6a63;line-height:1.4;margin-top:4px}
+  #dna.zoom .dt,#dna.zoom .df{transition:transform .08s,border-color .08s}
+  #dna.zoom .dt:hover{border-color:#5a1518;transform:scale(1.04)}
+  #dna.zoom .df:hover{filter:brightness(1.4)}
   #dna.min #dnaBody{display:none}
   #dnaCv{display:block;width:100%;height:112px;border:1px solid #1d0c0e;background:#060405}
   #dnaTiles{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-top:5px}
@@ -245,6 +259,7 @@
     <div id="dnaTiles"></div>
     <div id="dnaDev"></div>
     <div id="dnaFlags"></div>
+    <div id="dnaLens"></div>
   </div>
 </div>
 <script>
@@ -362,8 +377,10 @@
   }
 
   /* ---------- DOM paint ---------- */
-  function tile(k,v,cls,bar,tip){
-    return '<div class="dt" title="'+(tip||'')+'"><div class="k">'+k+'</div><div class="v '+(cls||'')+'">'+v+'</div>'+
+  var DET={};
+  function tile(k,v,cls,bar,tip,detail){
+    DET[k]={v:v,cls:cls||'',tip:tip||'',detail:detail||''};
+    return '<div class="dt" data-k="'+k+'"><div class="k">'+k+'</div><div class="v '+(cls||'')+'">'+v+'</div>'+
       (bar!=null?'<div class="dbar"><i style="width:'+Math.max(0,Math.min(100,bar))+'%"></i></div>':'')+'</div>';
   }
   function paint(){
@@ -386,28 +403,94 @@
     var tpm=(s5.numBuys||0)+(s5.numSells||0);
     var curve=a.bondingCurve!=null?pct(a.bondingCurve,0):(a.graduatedPool?'BONDED':'—');
     el('dnaTiles').innerHTML=
-      tile('BUY 1M',pct(b1),b1==null?'':b1>=55?'g':b1<45?'r':'a',b1,'share of trades that were buys, last 60s')+
-      tile('BUY 5M',pct(b5),b5==null?'':b5>=55?'g':b5<45?'r':'a',b5,'share of trades that were buys, last 5 min')+
-      tile('FLOW 1M',(flow1>=0?'+':'')+fmtUsd(flow1),flow1>=0?'g':'r',null,'buy $ minus sell $, last 60s')+
-      tile('TX/MIN',(tpm/5).toFixed(0),'',Math.min(100,tpm/5),'trades per minute, 5 min average')+
+      tile('BUY 1M',pct(b1),b1==null?'':b1>=55?'g':b1<45?'r':'a',b1,'Share of trades that were buys in the last 60 seconds. Counts trades, not size: one whale sell can outweigh many small buys.',
+           (s1.numBuys||0)+' buys / '+(s1.numSells||0)+' sells')+
+      tile('BUY 5M',pct(b5),b5==null?'':b5>=55?'g':b5<45?'r':'a',b5,'Share of trades that were buys in the last 5 minutes. On a coin a few minutes old this is most of its life.',
+           (s5.numBuys||0)+' buys / '+(s5.numSells||0)+' sells')+
+      tile('FLOW 1M',(flow1>=0?'+':'')+fmtUsd(flow1),flow1>=0?'g':'r',null,'Buy dollars minus sell dollars in the last 60 seconds. This is size-weighted, unlike BUY %.',
+           fmtUsd(s1.buyVolume||0)+' bought / '+fmtUsd(s1.sellVolume||0)+' sold')+
+      tile('TX/MIN',(tpm/5).toFixed(0),'',Math.min(100,tpm/5),'Trades per minute, 5-minute average. Also sets how fast the helix twists.',
+           tpm+' trades in 5 min, '+(s5.numTraders||0)+' wallets')+
       tile('ORGANIC',pct(orgPct,orgPct!=null&&orgPct<10?1:0),orgPct==null?'':orgPct<10?'r':orgPct<30?'a':'g',orgPct,
-           'share of 5-min volume Jupiter scores as organic (not bots / wash)')+
-      tile('LINKED',st.linked?pct(st.linked.pct,1):'…',st.linked?(st.linked.pct>=15?'r':st.linked.pct>=7?'a':'g'):'',
-           st.linked?st.linked.pct:null,'supply held by top holders that share a funding wallet')+
-      tile('BUNDLE',au.bundlerStats?pct(au.bundlerStats.holdingPctATH):'—',
+           'Share of 5-minute volume Jupiter scores as organic, not bots or wash trading. Under 10% means the volume and buy % are mostly not real demand.',
+           fmtUsd(org5)+' organic of '+fmtUsd(vol5))+
+      tile('LINKED',st.linked?pct(st.linked.pct,1):'\u2026',st.linked?(st.linked.pct>=15?'r':st.linked.pct>=7?'a':'g'):'',
+           st.linked?st.linked.pct:null,'Supply held by top holders that were funded by the same wallet, so probably one person. This is the pattern behind the DzGz dump.',
+           st.linked?st.linked.wallets+' wallets in shared-funder groups':'reading holders\u2026')+
+      tile('BUNDLE',au.bundlerStats?pct(au.bundlerStats.holdingPctATH):'\u2014',
            au.bundlerStats?(au.bundlerStats.holdingPctATH>=20?'r':au.bundlerStats.holdingPctATH>=10?'a':'g'):'',null,
-           'peak share of supply held by launch bundlers')+
+           'Peak share of supply held by wallets that bought in launch bundles.',
+           au.bundlerStats?(au.bundlerStats.totalBundles||0)+' bundles, '+(au.bundlerStats.totalNativeVol!=null?(+au.bundlerStats.totalNativeVol).toFixed(2)+' SOL':'?'):'')+
       tile('TOP10',pct(au.topHoldersPercentage),au.topHoldersPercentage>=35?'r':au.topHoldersPercentage>=22?'a':'',
-           au.topHoldersPercentage,'top 10 holders, curve and pools excluded')+
-      tile('MCAP',fmtUsd(a.mcap),'')+tile('LIQ',fmtUsd(a.liquidity),'')+
-      tile('CURVE',curve,'',a.bondingCurve,'pump.fun bonding curve progress')+
-      tile('AGE',age(a.createdAt||(a.firstPool&&a.firstPool.createdAt)),'');
+           au.topHoldersPercentage,'Supply held by the 10 largest holders, bonding curve and pools excluded.',
+           (a.holderCount!=null?Number(a.holderCount).toLocaleString():'?')+' holders total')+
+      tile('MCAP',fmtUsd(a.mcap),'',null,'Market cap in USD at Jupiter\'s last price.',
+           a.usdPrice?'price $'+Number(a.usdPrice).toPrecision(4):'')+
+      tile('LIQ',fmtUsd(a.liquidity),'',null,'Liquidity in the main pool. Thin liquidity means your own sell moves the price.',
+           a.stats5m&&a.stats5m.liquidityChange!=null?'5m change '+(a.stats5m.liquidityChange>=0?'+':'')+a.stats5m.liquidityChange.toFixed(0)+'%':'')+
+      tile('CURVE',curve,'',a.bondingCurve,'pump.fun bonding curve progress. 100% = graduates to a real pool.',
+           a.launchpad?a.launchpad:'')+
+      tile('AGE',age(a.createdAt||(a.firstPool&&a.firstPool.createdAt)),'',null,'Time since the first pool was created.',
+           (a.createdAt||(a.firstPool&&a.firstPool.createdAt))?'created '+new Date(a.createdAt||a.firstPool.createdAt).toLocaleTimeString([], {hour12:false}):'');
     el('dnaDev').innerHTML='holders <b>'+(a.holderCount!=null?Number(a.holderCount).toLocaleString():'—')+'</b>'+
       ' · traders 5m <b>'+(s5.numTraders||0)+'</b> (net buyers <b>'+(s5.numNetBuyers||0)+'</b>)'+
       ' · dev <b>'+(au.devMints!=null?Number(au.devMints).toLocaleString():'?')+'</b> launches, <b>'+(au.devMigrations||0)+'</b> bonded'+
       (a.organicScoreLabel?' · organic score <b>'+a.organicScoreLabel+'</b>':'');
-    el('dnaFlags').innerHTML=F.list.map(function(x){return '<span class="df '+x[0]+'">'+x[1]+'</span>'}).join('');
+    el('dnaFlags').innerHTML=F.list.map(function(x,i){return '<span class="df '+x[0]+'" data-f="'+i+'">'+x[1]+'</span>'}).join('');
+    FL=F.list;
+    lensRefresh();
   }
+
+  /* ---------- hover zoom ---------- */
+  var FL=[], ZOOM=true, MX=-1, MY=-1;
+  try{ ZOOM=localStorage.getItem('dnaZoom')!=='0'; }catch(e){}
+  var FLAGTIP=[
+    [/^WASH/,'Under 10% of the last 5 minutes of volume is organic. Most of the trading is bots or wash, so volume and buy % overstate real demand.'],
+    [/^LOW ORGANIC/,'Under 30% of the last 5 minutes of volume is organic.'],
+    [/^BUNDLED/,'Launch bundlers held this share of supply at their peak. They can sell into your buy.'],
+    [/^LINKED/,'Top holders that share a funding wallet. Together they act like one large holder that does not show in the top 10.'],
+    [/^DEV-FUNDED/,'Holders funded by the dev wallet. The dev holds more than the dev wallet shows.'],
+    [/^TOP10/,'High concentration in the 10 largest holders. One of them selling moves the price hard.'],
+    [/^SERIAL DEV/,'This dev has launched many coins. Most serial launches never bond.'],
+    [/^BOTS HOLD/,'Wallets Jupiter tags as bots hold this share of supply.'],
+    [/^MINT AUTH/,'The mint authority is still on: more tokens can be printed.'],
+    [/^FREEZE AUTH/,'The freeze authority is still on: your tokens can be frozen.'],
+    [/^SYNC SELL/,'Five or more sells from four or more wallets in the same second. That is a coordinated dump, the DzGz pattern.'],
+    [/^SYNC BUY/,'Five or more buys from four or more wallets in the same second. Usually a bundle or a bot pumping the tape.'],
+    [/^NO FLAGS/,'None of the checks tripped. That is not a safety guarantee.']
+  ];
+  function lensShow(t){
+    var L=el('dnaLens'), body=el('dnaBody'), html='';
+    if(!ZOOM||!t){ L.classList.remove('on'); return; }
+    if(t.classList.contains('dt')){
+      var d=DET[t.getAttribute('data-k')]; if(!d){ L.classList.remove('on'); return; }
+      html='<div class="lk">'+t.getAttribute('data-k')+'</div><div class="lv '+d.cls+'">'+d.v+'</div>'+
+           (d.detail?'<div class="ld">'+d.detail+'</div>':'')+(d.tip?'<div class="lt">'+d.tip+'</div>':'');
+    } else {
+      var f=FL[+t.getAttribute('data-f')]; if(!f){ L.classList.remove('on'); return; }
+      var tip=''; FLAGTIP.forEach(function(x){ if(!tip&&x[0].test(f[1])) tip=x[1]; });
+      html='<div class="lk">FLAG</div><div class="lv '+f[0]+'" style="font-size:17px">'+f[1]+'</div>'+
+           (tip?'<div class="lt">'+tip+'</div>':'');
+    }
+    L.innerHTML=html;
+    var br=body.getBoundingClientRect(), r=t.getBoundingClientRect();
+    var lw=L.offsetWidth||220, lh=L.offsetHeight||90;
+    var x=r.left-br.left+r.width/2-lw/2; x=Math.max(2,Math.min(br.width-lw-2,x));
+    var y=r.top-br.top-lh-6; if(y<0) y=r.bottom-br.top+6;
+    L.style.left=x+'px'; L.style.top=y+'px';
+    L.classList.add('on');
+  }
+  function lensAt(x,y){
+    if(x<0) return lensShow(null);
+    var t=document.elementFromPoint(x,y); t=t&&t.closest?t.closest('#dna .dt,#dna .df'):null;
+    lensShow(t);
+  }
+  function lensRefresh(){ if(MX>=0) lensAt(MX,MY); }
+  ['dnaTiles','dnaFlags'].forEach(function(id){
+    el(id).addEventListener('mousemove',function(e){ MX=e.clientX; MY=e.clientY; lensAt(MX,MY); });
+    el(id).addEventListener('mouseleave',function(){ MX=MY=-1; lensShow(null); });
+  });
+  el('dna').classList.toggle('zoom',ZOOM);
 
   /* ---------- helix ---------- */
   var cv=el('dnaCv'), cx=cv.getContext('2d'), W=0,H=0,DPR=1;
@@ -497,6 +580,8 @@
   window.addEventListener('resize',function(){ size(); });
   document.addEventListener('visibilitychange',kick);
   window.DNA={
+    zoom:function(on){ if(on==null) return ZOOM; ZOOM=!!on; try{localStorage.setItem('dnaZoom',ZOOM?'1':'0');}catch(e){}
+      el('dna').classList.toggle('zoom',ZOOM); if(!ZOOM) lensShow(null); return ZOOM; },
     set:function(m,s){ select(m||null,s,false); },
     // a held coin fills the panel only when nothing was picked by hand
     auto:function(m,s){ if(!st.mint||st.auto) select(m,s,true); },
@@ -1322,6 +1407,8 @@ function cogOpen(){
     '<div class="ovrow"><span class="lbl">SOUND</span><button class="fm'+(SOUND?' on':'')+'" id="sSnd">'+(SOUND?'ON':'OFF')+'</button></div>'+
     '<div class="ovrow"><span class="lbl">OPACITY</span><input type="range" class="opa" id="sOpa" min="20" max="100" step="5" value="'+OPA.pct+'" style="flex:1;width:auto;accent-color:#ff8a5c">'+
       '<span class="lbl" id="sOpaV" style="min-width:34px;text-align:right">'+OPA.pct+'%</span></div>'+
+    '<div class="ovrow"><span class="lbl" title="hovering a GENOME tile or flag shows it large with what it means">GENOME ZOOM</span>'+
+      '<button class="fm'+(window.DNA&&DNA.zoom()?' on':'')+'" id="sZoom">'+(window.DNA&&DNA.zoom()?'ON':'OFF')+'</button></div>'+
     '<div class="ovrow"><span class="lbl" title="go fully solid while the mouse is over the box, see-through when it leaves">SOLID ON HOVER</span>'+
       '<button class="fm'+(OPA.hover?' on':'')+'" id="sOpaH">'+(OPA.hover?'ON':'OFF')+'</button>'+
       '<span class="lbl" id="sOpaN" style="margin-left:6px"></span></div>'+
@@ -1371,6 +1458,8 @@ function cogOpen(){
     i.addEventListener('change',commit); });
   $('sOpa').addEventListener('input',function(){
     OPA.pct=parseInt(this.value,10); $('sOpaV').textContent=OPA.pct+'%'; opaSave(); opaSend(OPA.pct/100); });
+  $('sZoom').onclick=function(){ var on=window.DNA?DNA.zoom(!DNA.zoom()):false;
+    this.textContent=on?'ON':'OFF'; this.className='fm'+(on?' on':''); };
   $('sOpaH').onclick=function(){ OPA.hover=!OPA.hover; opaSave();
     this.textContent=OPA.hover?'ON':'OFF'; this.className='fm'+(OPA.hover?' on':''); };
 
