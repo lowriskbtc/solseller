@@ -402,6 +402,13 @@
       '<span>'+fmtUsd(a.mcap)+'</span><span>'+age(a.createdAt||(a.firstPool&&a.firstPool.createdAt))+'</span>';
     var tpm=(s5.numBuys||0)+(s5.numSells||0);
     var curve=a.bondingCurve!=null?pct(a.bondingCurve,0):(a.graduatedPool?'BONDED':'—');
+    /* Liquidity as a share of market cap colours BOTH tiles: under 10% the cap
+       sits on a thin pool (a modest sell craters it, or the cap is inflated),
+       10-20% is thin, 20%+ is healthy. pump.fun curve coins read high by design. */
+    var lmr=(a.mcap>0&&a.liquidity!=null)?100*a.liquidity/a.mcap:null;
+    var lmc=lmr==null?'':lmr<10?'r':lmr<20?'a':'g';
+    var lmtxt=lmr==null?'':'liquidity = '+lmr.toFixed(0)+'% of market cap';
+    var lmtip=' Colour: liquidity / market cap. Green 20%+, yellow 10-20%, red under 10% (a thin pool under a big cap: a modest sell moves it hard).';
     el('dnaTiles').innerHTML=
       tile('BUY 1M',pct(b1),b1==null?'':b1>=55?'g':b1<45?'r':'a',b1,'Share of trades that were buys in the last 60 seconds. Counts trades, not size: one whale sell can outweigh many small buys.',
            (s1.numBuys||0)+' buys / '+(s1.numSells||0)+' sells')+
@@ -424,10 +431,10 @@
       tile('TOP10',pct(au.topHoldersPercentage),au.topHoldersPercentage>=35?'r':au.topHoldersPercentage>=22?'a':'',
            au.topHoldersPercentage,'Supply held by the 10 largest holders, bonding curve and pools excluded.',
            (a.holderCount!=null?Number(a.holderCount).toLocaleString():'?')+' holders total')+
-      tile('MCAP',fmtUsd(a.mcap),'',null,'Market cap in USD at Jupiter\'s last price.',
-           a.usdPrice?'price $'+Number(a.usdPrice).toPrecision(4):'')+
-      tile('LIQ',fmtUsd(a.liquidity),'',null,'Liquidity in the main pool. Thin liquidity means your own sell moves the price.',
-           a.stats5m&&a.stats5m.liquidityChange!=null?'5m change '+(a.stats5m.liquidityChange>=0?'+':'')+a.stats5m.liquidityChange.toFixed(0)+'%':'')+
+      tile('MCAP',fmtUsd(a.mcap),lmc,null,'Market cap in USD at Jupiter\'s last price.'+lmtip,
+           (lmtxt?lmtxt+' · ':'')+(a.usdPrice?'price $'+Number(a.usdPrice).toPrecision(4):''))+
+      tile('LIQ',fmtUsd(a.liquidity),lmc,null,'Liquidity in the main pool. Thin liquidity means your own sell moves the price.'+lmtip,
+           (lmtxt?lmtxt+' · ':'')+(a.stats5m&&a.stats5m.liquidityChange!=null?'5m change '+(a.stats5m.liquidityChange>=0?'+':'')+a.stats5m.liquidityChange.toFixed(0)+'%':''))+
       tile('CURVE',curve,'',a.bondingCurve,'pump.fun bonding curve progress. 100% = graduates to a real pool.',
            a.launchpad?a.launchpad:'')+
       tile('AGE',age(a.createdAt||(a.firstPool&&a.firstPool.createdAt)),'',null,'Time since the first pool was created.',
