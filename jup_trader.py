@@ -1636,10 +1636,33 @@ _sell_inflight_guard = threading.Lock()
 SELL_WAIT_S = 12.0
 
 
+class _SellEv(threading.Event):
+    """The per-mint 'sell resolved' event, which also tells the TP/SL
+    executor's dump guard that this was OUR sell: its price impact must not
+    read as a dump and sell the rest of the position."""
+
+    def __init__(self, mint):
+        super().__init__()
+        self._mint = mint
+
+    def set(self):
+        super().set()
+        try:
+            if TPSL is not None:
+                TPSL.note_sell_done(self._mint)
+        except Exception:
+            pass
+
+
 def _sell_begin(mint):
-    ev = threading.Event()
+    ev = _SellEv(mint)
     with _sell_inflight_guard:
         _sell_inflight[mint] = ev
+    try:
+        if TPSL is not None:
+            TPSL.note_sell(mint)
+    except Exception:
+        pass
     return ev
 
 
@@ -4653,7 +4676,9 @@ def api_paper_tpsl_config():
               # the quote-trigger knobs belong here too: if the live quote path
               # misbehaves it has to be switchable from the box, because the
               # only alternative is a restart and a restart disarms the executor
-              "quote_trigger", "quote_band_frac", "retry_after_fail_s"):
+              "quote_trigger", "quote_band_frac", "retry_after_fail_s",
+              "dump_on", "dump_drop_pct", "dump_window_s", "dump_sell_pct",
+              "dump_confirm", "dump_quiet_s"):
         if k in d:
             PAPER_TPSL.cfg[k] = d[k]
     if "per" in d and isinstance(d["per"], dict):
@@ -4825,7 +4850,9 @@ def api_tpsl_config():
               # the quote-trigger knobs belong here too: if the live quote path
               # misbehaves it has to be switchable from the box, because the
               # only alternative is a restart and a restart disarms the executor
-              "quote_trigger", "quote_band_frac", "retry_after_fail_s"):
+              "quote_trigger", "quote_band_frac", "retry_after_fail_s",
+              "dump_on", "dump_drop_pct", "dump_window_s", "dump_sell_pct",
+              "dump_confirm", "dump_quiet_s"):
         if k in d:
             TPSL.cfg[k] = d[k]
     if "per" in d and isinstance(d["per"], dict):
@@ -4834,6 +4861,8 @@ def api_tpsl_config():
     # dragged past the current price does not stay latched from the old one.
     for st in TPSL._pos.values():
         st.fired_kind, st.streak, st.side = None, 0, None
+    for ds in TPSL._dump.values():          # new dump line: start clean too
+        ds.reset(); ds.latched, ds.latched_hi = False, None
     TPSL.save()
     return jsonify(TPSL.status())
 

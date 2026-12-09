@@ -37,6 +37,7 @@ On Windows, `sellbox.bat` opens the compact always-on-top trade box (`pin_topmos
 
 - **GENOME panel:** a live double helix of the selected coin's trades (buys on one strand, sells on the other, bead size = trade size) with buy share, dollar flow, organic-volume share, linked-wallet share (top holders funded by the same wallet), launch-bundle share, top-10 concentration, dev launch history and a heuristic risk score. Many sells from different wallets in the same second flash the helix red. Data comes from Jupiter's public datapi, fetched by the browser directly. Minimizable.
 - **Opacity:** a slider in settings makes the trade box window see-through (Windows only, via the layered-window alpha), with an option to go solid while the mouse is over it.
+- **Dump guard (off by default):** sells when a position falls a set percentage below its highest price of the last N seconds, the fast give-back a stop-loss measured from entry misses. Runs in the TP/SL executor on the live on-chain curve price, needs ARM, and stands down around your own sells so their price impact never trips it. `_dump_replay.py` replays the rule over past positions on 1-second candles to pick the numbers.
 - **Landing:** each signed transaction is fanned out to every configured RPC key at once and re-sent every second until it lands or 40 s pass. The fee is paid once and a signature can only execute once, so extra copies cost no SOL.
 
 ## Security
@@ -52,4 +53,4 @@ pip install -r requirements-test.txt
 pytest tests
 ```
 
-63 tests cover the TP/SL trigger logic tick by tick, the bonding-curve math (invariants, fees, chunked exits), wallet ranking, pump.fun event decoding, model-output parsing and the host guard. Every protection was verified by a deliberate mutation that the suite catches (11/11). The tests never import `jup_trader.py` (it loads keys and opens RPC sessions on import) and block the network.
+76 tests cover the TP/SL trigger logic and the dump guard tick by tick, the bonding-curve math (invariants, fees, chunked exits), wallet ranking, pump.fun event decoding, model-output parsing and the host guard. Every protection was verified by a deliberate mutation that the suite catches (11/11). The tests never import `jup_trader.py` (it loads keys and opens RPC sessions on import) and block the network.

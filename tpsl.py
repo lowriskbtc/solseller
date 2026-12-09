@@ -99,6 +99,13 @@ DEFAULTS = {
     "quote_reuse_chain_s": 6.0, # ...or this fresh, when the live curve vouches for its floor
     "recal_every_s": 120.0,     # re-check the curve->Jupiter fee ratio this often
     "jup_quote_rpm": 20,        # cap on calibration+prewarm quotes (budget is 60/min)
+    # -- dump guard (2026-12-08, see dump_decide and _dump_replay.py) --
+    "dump_on": False,           # sell when the price falls fast from its recent high
+    "dump_drop_pct": 15.0,      # this far below...
+    "dump_window_s": 30.0,      # ...the highest price of the last this-many seconds
+    "dump_sell_pct": 100.0,
+    "dump_confirm": 2,          # distinct price prints past the line before it sells
+    "dump_quiet_s": 6.0,        # after one of YOUR sells settles, ignore the drop it caused
 }
 
 # state values a position can hold, per side
@@ -314,7 +321,118 @@ def decide(st, *, pnl_pct, limits, now, price_age_s, basis, in_flight,
     return FIRE, st.last_reason, hit
 
 
+class DumpState:
+    """Per-mint dump-guard memory. Plain data; dump_decide() mutates it."""
+
+    __slots__ = ("hist", "streak", "last_px_ts", "amount", "quiet_until",
+                 "latched", "latched_hi", "last_reason", "drop_pct",
+                 "fired_ts", "fired_drop")
+
+    def __init__(self):
+        self.hist = []            # [(price_ts, value multiple)] inside the window
+        self.streak = 0
+        self.last_px_ts = None
+        self.amount = None        # tokens held when the history was built
+        self.quiet_until = 0.0
+        self.latched = False      # fired; waits for a new high before it can again
+        self.latched_hi = None
+        self.last_reason = ""
+        self.drop_pct = None      # current drop from the window high, for the UI
+        self.fired_ts = 0.0
+        self.fired_drop = None
+
+    def reset(self):
+        self.hist, self.streak, self.last_px_ts = [], 0, None
+        self.drop_pct = None
+
+    def snapshot(self):
+        return {"reason": self.last_reason, "drop_pct": self.drop_pct,
+                "latched": self.latched, "fired_ts": self.fired_ts,
+                "fired_drop": self.fired_drop}
+
+
+def dump_decide(ds, *, mult, price_ts, price_age_s, now, cfg, armed,
+                in_flight, amount, fires_today=0):
+    """PURE. Is this position being dumped on right now?
+
+    Fires when the position's value falls `dump_drop_pct` below the highest
+    value seen in the last `dump_window_s` seconds. That is the move a stop-loss
+    misses: SL is measured from ENTRY, so a coin that runs +60% and then gives
+    back 25% in ten seconds is still "in band" for SL the whole way down.
+
+    `mult` is value / cost (1 + pnl/100). Only the ratio between prints matters,
+    so a partial sell, which scales cost and value together, does not move it.
+    Your OWN sell does move the price, though, so any change in the amount held
+    wipes the history, and so does the quiet window after a sell of yours.
+
+    Chosen 2026-12-08 off _dump_replay.py over 110 real positions (1s candles):
+    15% / 30s fired on 38, beat his actual exit on 20 and lost on 17, net
+    +0.30 SOL against a realised -0.57 SOL, positive in both halves of the
+    sample and at 1s, 2s and 4s landing delay.
+    Returns (action, reason, drop_pct).
+    """
+    if not cfg.get("dump_on"):
+        ds.reset()
+        ds.last_reason = "off"
+        return HOLD, ds.last_reason, None
+    if ds.amount is not None and amount is not None and amount != ds.amount:
+        ds.reset()               # a buy or sell of yours: start a fresh history
+    ds.amount = amount
+    if now < ds.quiet_until:
+        ds.reset()
+        ds.last_reason = "quiet after your own trade"
+        return HOLD, ds.last_reason, None
+    m = _num(mult, None)
+    max_age = _num(cfg.get("max_price_age_s"), DEFAULTS["max_price_age_s"])
+    if m is None or m <= 0 or price_age_s is None or price_age_s > max_age:
+        ds.reset()               # a dead feed must not carry a stale high forward
+        ds.last_reason = "no fresh price"
+        return HOLD, ds.last_reason, None
+    if in_flight:
+        ds.last_reason = "sell in flight"
+        return HOLD, ds.last_reason, None
+    if price_ts is not None and price_ts == ds.last_px_ts:
+        return HOLD, ds.last_reason, ds.drop_pct      # same print, no new information
+    ds.last_px_ts = price_ts
+    t = price_ts if price_ts is not None else now
+    win = _num(cfg.get("dump_window_s"), DEFAULTS["dump_window_s"]) or 30.0
+    ds.hist.append((t, m))
+    ds.hist = [x for x in ds.hist if x[0] >= t - win]
+    hi = max(x[1] for x in ds.hist)
+    if ds.latched and m > (ds.latched_hi or 0):
+        ds.latched, ds.latched_hi = False, None       # a new high re-arms it
+    drop = round((1 - m / hi) * 100, 2)
+    ds.drop_pct = drop
+    need_drop = _num(cfg.get("dump_drop_pct"), DEFAULTS["dump_drop_pct"]) or 15.0
+    if drop < need_drop:
+        ds.streak = 0
+        ds.last_reason = "-%.1f%% from %ds high (line -%g%%)" % (drop, win, need_drop)
+        return HOLD, ds.last_reason, drop
+    if ds.latched:
+        ds.last_reason = "dump already sold; waiting for a new high"
+        return HOLD, ds.last_reason, drop
+    ds.streak += 1
+    need = max(1, int(_num(cfg.get("dump_confirm"), DEFAULTS["dump_confirm"])))
+    if ds.streak < need:
+        ds.last_reason = "DUMP -%.1f%% confirming %d/%d" % (drop, ds.streak, need)
+        return HOLD, ds.last_reason, drop
+    if not armed:
+        ds.last_reason = "DUMP -%.1f%% - DISARMED" % drop
+        return HOLD, ds.last_reason, drop
+    cap = int(_num(cfg.get("max_fires_per_day"), DEFAULTS["max_fires_per_day"]))
+    if fires_today >= cap:
+        ds.last_reason = "daily fire cap reached (%d)" % cap
+        return HOLD, ds.last_reason, drop
+    ds.latched, ds.latched_hi, ds.streak = True, hi, 0
+    ds.fired_ts, ds.fired_drop = now, drop
+    ds.last_reason = "DUMP -%.1f%% in %ds - FIRE" % (drop, win)
+    return FIRE, ds.last_reason, drop
+
+
 def sell_pct_for(cfg, kind):
+    if kind == "dump":
+        v = _num(cfg.get("dump_sell_pct"), DEFAULTS["dump_sell_pct"])
+        return min(100.0, max(0.0, v))
     key = "tp_sell_pct" if kind == "tp" else "sl_sell_pct"
     v = _num(cfg.get(key), DEFAULTS[key])
     return min(100.0, max(0.0, v))
@@ -481,6 +599,7 @@ class Executor:
 
         self._lock = threading.Lock()
         self._pos = {}            # mint -> PosState
+        self._dump = {}           # mint -> DumpState
         self._rows = []           # last holdings snapshot
         self._px = {}             # mint -> (usd, origin_ts)
         self._qx = {}             # mint -> (sol_out, origin_ts, size) from a quote
@@ -640,6 +759,9 @@ class Executor:
             for m in list(self._pos):
                 if m not in held:
                     del self._pos[m]      # position closed -> forget its state
+            for m in list(self._dump):
+                if m not in held:
+                    del self._dump[m]
             # ...and stop paying to quote it, and drop its last quote so a
             # re-buy can never be priced off the previous position's number.
             self._hot &= held
@@ -1037,15 +1159,51 @@ class Executor:
                 # and how old that number was is the whole latency question, and
                 # it is not recoverable after the fact.
                 to_fire.append((r, st, kind, pnl, src, age))
+                continue
+            # DUMP GUARD. Runs on the same price the TP/SL just saw, after it,
+            # so a TP/SL fire on this tick always wins. A TP/SL cooldown also
+            # holds it: a position that was just sold is not dumping, it is
+            # absorbing our own exit.
+            ds = self._dump.setdefault(m, DumpState())
+            cd = _num(self.cfg.get("cooldown_s"), DEFAULTS["cooldown_s"]) or 0.0
+            busy = (m in self._in_flight) or bool(
+                st.fired_ts and (self.d.now() - st.fired_ts) < cd)
+            da, _dr, drop = dump_decide(
+                ds, mult=(None if pnl is None else 1 + pnl / 100.0),
+                price_ts=px_ts, price_age_s=age, now=self.d.now(),
+                cfg=self.cfg, armed=armed, in_flight=busy,
+                amount=_num(r.get("amount"), None),
+                fires_today=self.fires_today())
+            if da == FIRE:
+                to_fire.append((r, st, "dump", pnl, src, age))
         for r, st, kind, pnl, src, age in to_fire:
-            self._fire(r, st, kind, pnl, src=src, age=age)
+            ok = self._fire(r, st, kind, pnl, src=src, age=age)
+            if kind == "dump" and not ok:
+                ds = self._dump.get(r["mint"])
+                if ds is not None:
+                    ds.latched, ds.latched_hi = False, None
         return to_fire
+
+    # ---- your own trades (called from jup_trader's sell path) ----
+    def note_sell(self, mint):
+        """A sell of this mint is starting, manual or ours. Its price impact is
+        not a dump, so the guard stands down until it settles (or 30s)."""
+        ds = self._dump.setdefault(mint, DumpState())
+        ds.quiet_until = self.d.now() + 30.0
+        ds.reset()
+
+    def note_sell_done(self, mint):
+        ds = self._dump.get(mint)
+        if ds is not None:
+            q = _num(self.cfg.get("dump_quiet_s"), DEFAULTS["dump_quiet_s"]) or 0.0
+            ds.quiet_until = self.d.now() + q
+            ds.reset()
 
     def _fire(self, row, st, kind, pnl, src=None, age=None):
         mint = row["mint"]
         pct = sell_pct_for(self.cfg, kind)
         if pct <= 0:
-            return
+            return False
         sym = row.get("symbol") or mint[:4]
 
         # NON-BLOCKING, and that is load-bearing. _fire runs synchronously on
@@ -1064,7 +1222,7 @@ class Executor:
             st.fired_kind, st.fired_ts, st.state = None, 0.0, PENDING
             self.event("%s %s deferred — a sell is already in flight on it"
                        % (kind.upper(), sym), "warn")
-            return
+            return False
 
         # Mark BEFORE the sell: _in_flight is what stops the next tick (3s away)
         # from firing the same position again while this one is still building.
@@ -1074,8 +1232,14 @@ class Executor:
         st.state = FIRED
         st.fired_kind = kind
         st.fired_ts = self.d.now()
-        self.event("%s %s %.1f%% -> SELL %g%%" % (kind.upper(), sym, pnl, pct),
-                   kind)
+        ds = self._dump.get(mint) if kind == "dump" else None
+        if ds is not None:
+            self.event("DUMP %s -%.1f%% from its %gs high -> SELL %g%%" % (
+                sym, ds.fired_drop or 0, _num(self.cfg.get("dump_window_s"), 30.0),
+                pct), "sl")
+        else:
+            self.event("%s %s %.1f%% -> SELL %g%%" % (kind.upper(), sym, pnl, pct),
+                       kind)
 
         # Journalled only now, with every double-fire guard above already set.
         jid = self._next_jid()
@@ -1084,7 +1248,8 @@ class Executor:
                       pnl_pct=pnl, sell_pct=pct,
                       price_source=src, price_age_s=age, streak=st.streak,
                       cost_sol=row.get("cost_sol"), amount=row.get("amount"),
-                      basis=row.get("basis"), cfg=self._cfg_snapshot(mint))
+                      basis=row.get("basis"), cfg=self._cfg_snapshot(mint),
+                      dump_drop_pct=(ds.fired_drop if ds is not None else None))
 
         # Decided here, synchronously, off the same numbers that fired.
         warm = self._reusable_quote(row, pct, kind)
@@ -1107,6 +1272,8 @@ class Executor:
                 # position is still exposed and the next tick has to try again.
                 st.fired_kind = None
                 st.fired_ts = 0.0
+                if ds is not None:
+                    ds.latched, ds.latched_hi = False, None
                 self.event("%s %s FAILED: %s" % (kind.upper(), sym, e), "error")
                 self._journal("send_fail", jid=jid, mint=mint, kind=kind,
                               err=str(e), send_s=self.d.now() - t0)
@@ -1128,6 +1295,7 @@ class Executor:
                              name="tpsl-sell-" + mint[:6]).start()
         else:
             _send()
+        return True
 
     def sell_settled(self, mint, status, err=None, sig=None):
         # sig: the caller's signature for this sell, when it has one. Normally
@@ -1178,6 +1346,9 @@ class Executor:
             retry = _num(self.cfg.get("retry_after_fail_s"),
                          DEFAULTS["retry_after_fail_s"]) or 0.0
             st.fired_ts = self.d.now() - max(0.0, cd - retry)
+        ds = self._dump.get(mint)
+        if ds is not None and ds.latched:
+            ds.latched, ds.latched_hi = False, None
         self.event("SELL %s did not land (%s%s) — re-arming, still holding"
                    % (sym, status, (": %s" % err) if err else ""), "error")
         self.refresh_holdings("post-fail")
@@ -1299,6 +1470,7 @@ class Executor:
                         "price_age_s": round(age, 1) if age is not None else None,
                         "tp": lim["tp"], "sl": lim["sl"], "off": lim["off"],
                         "protected": bool(r.get("basis") == "ok" and not lim["off"]),
+                        "dump": (self._dump[m].snapshot() if m in self._dump else None),
                         **st.snapshot()})
         return {"ok": True, "armed": bool(self.cfg.get("armed")),
                 "cfg": {k: v for k, v in self.cfg.items() if k != "per"},

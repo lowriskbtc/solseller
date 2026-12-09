@@ -971,9 +971,18 @@ function livePnl(h){ return h.pnl_pct!=null?h.pnl_pct:null; }
    An UNPROTECTED position crossing its line is the opposite: nothing is going
    to happen unless you click. That is what this banner is for, and it is the
    old one-click SELL, unchanged. */
+var DUMPSEEN={};
 function checkAlerts(){
   var hits=[];
   SRV.positions.forEach(function(h){
+    var dg=h.dump;
+    if(dg&&dg.fired_ts&&DUMPSEEN[h.mint]!==dg.fired_ts){
+      if(DUMPSEEN[h.mint]!==undefined||Date.now()/1000-dg.fired_ts<30){
+        log('DUMP GUARD sold '+esc(h.symbol||'?')+': -'+(dg.fired_drop||0).toFixed(1)+'% from its recent high','#ff5a5f');
+        beep('sl');
+      }
+      DUMPSEEN[h.mint]=dg.fired_ts;
+    }
     var p=h.pnl_pct; if(p==null) return;
     var L=limitsFor(h.mint);
     var hit = p>=L.tp ? 'tp' : (p<=-Math.abs(L.sl) ? 'sl' : null);
@@ -1449,6 +1458,16 @@ function cogOpen(){
       '<span class="lbl" title="consecutive 3s price polls past the line before it sells — stops one bad tick dumping a position">ticks past the line</span></div>'+
     '<div class="ovrow"><span class="lbl">MAX PX AGE</span><input id="sAge" value="'+(C.max_price_age_s==null?20:C.max_price_age_s)+'">'+
       '<span class="lbl" title="a price older than this blocks all selling — a dead feed must not look like a flat market">s before it refuses to act</span></div>'+
+    '<h1 style="margin-top:12px">DUMP GUARD</h1>'+
+    '<div class="ovrow"><span class="lbl" title="sell when the price falls fast from its recent high, even while still above your stop-loss">AUTO-SELL DUMP</span>'+
+      '<button class="fm'+(C.dump_on?' on':'')+'" id="sDump">'+(C.dump_on?'ON':'OFF')+'</button>'+
+      '<span style="flex:1"></span><span class="lbl">SELL</span><input id="sDumpAmt" value="'+(C.dump_sell_pct==null?100:C.dump_sell_pct)+'"><span class="lbl">%</span></div>'+
+    '<div class="ovrow"><span class="lbl">DUMP =</span><input id="sDumpDrop" value="'+(C.dump_drop_pct==null?15:C.dump_drop_pct)+'">'+
+      '<span class="lbl">% drop from the</span><input id="sDumpWin" value="'+(C.dump_window_s==null?30:C.dump_window_s)+'"><span class="lbl">s high</span></div>'+
+    '<div class="ovnote" style="margin:0 0 8px">Needs ARM, runs on the trader with this box closed. '+
+      'Your own sells never trip it. Replayed on your last 110 trades, 15% / 30s sold 38 times and came out about +0.3 SOL ahead of your real exits. '+
+      'A rug that dumps in one second is over before anything can sell.'+
+      (C.dump_on==null?' <span class="dn">Trader restart needed before this works.</span>':'')+'</div>'+
     '<div class="ovrow"><span class="lbl">SOUND</span><button class="fm'+(SOUND?' on':'')+'" id="sSnd">'+(SOUND?'ON':'OFF')+'</button></div>'+
     '<div class="ovrow"><span class="lbl">OPACITY</span><input type="range" class="opa" id="sOpa" min="20" max="100" step="5" value="'+OPA.pct+'" style="flex:1;width:auto;accent-color:#ff8a5c">'+
       '<span class="lbl" id="sOpaV" style="min-width:34px;text-align:right">'+OPA.pct+'%</span></div>'+
@@ -1485,6 +1504,9 @@ function cogOpen(){
     var body={tp_pct:num('sTp',gtp), sl_pct:num('sSl',gsl),
               tp_sell_pct:num('sTpAmt',100), sl_sell_pct:num('sSlAmt',100),
               confirm_ticks:num('sTicks',2), max_price_age_s:num('sAge',20),
+              dump_on:($('sDump').className.indexOf(' on')>=0),
+              dump_drop_pct:num('sDumpDrop',15), dump_window_s:num('sDumpWin',30),
+              dump_sell_pct:num('sDumpAmt',100),
               per:per};
     try{
       var j=await jpost(ep('/tpsl/config'),body);
@@ -1499,6 +1521,9 @@ function cogOpen(){
     if(SOUND) beep('tp');                 // also unlocks AudioContext on a gesture
     try{ localStorage.setItem('t8_tpsl_snd',SOUND?'1':'0'); }catch(e){} };
   $('sClose').onclick=function(){ commit(); cogClose(); };
+  $('sDump').onclick=function(){ var on=this.className.indexOf(' on')<0;
+    this.textContent=on?'ON':'OFF'; this.className='fm'+(on?' on':''); commit();
+    log('dump guard '+(on?'ON':'OFF')+(on&&!SRV.armed?' (needs ARM to sell)':''),'#ffb020'); };
   Array.prototype.forEach.call(ov.querySelectorAll('input:not(.opa)'),function(i){
     i.addEventListener('change',commit); });
   $('sOpa').addEventListener('input',function(){
