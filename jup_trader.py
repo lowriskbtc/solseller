@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 import threading
 from datetime import datetime
@@ -32,6 +33,7 @@ import smart_exit as _smx_mod   # flow-evidence exits: paper-enforced, live-shad
 import flow_source as _flow_mod  # per-mint trade flow (RPC logs; PumpPortal key-gated it)
 import pyramid as _pyr_mod      # scale-in ladder policy — GHOST ONLY (see its header)
 import tpsl as _tpsl_mod        # server-side TP/SL executor for the pop-out box
+import chainpx as _chainpx_mod  # on-chain pump.fun curve prices for TP/SL triggers
 import paper as _paper_mod      # simulated book for the pop-out box (its own journal)
 import trade_context as _ctx_mod   # records WHY a trade happened (see its header)
 
@@ -43,6 +45,7 @@ CTX = None
 # None-by-default because execute_swap()'s journal hook pokes it after every
 # fill, and that hook has to be safe long before (and after) the executor runs.
 TPSL = None
+CHAIN = None   # chainpx.CurveFeed, started with the TP/SL executor
 
 # The paper book and ITS OWN executor instance. Deliberately a second Executor
 # rather than a mode on the first: they must be able to be armed independently,
@@ -106,7 +109,11 @@ JITO_TIP_MIN, JITO_TIP_MAX = 2000, 300000  # clamp dynamic tip (0.000002–0.000
 # — _pumpportal_tx() feeds that same constant to the live sniper's priorityFee,
 # so shrinking it to get cheap dashboard sells would silently under-fee snipes.
 ECO_PRIORITY_LAMPORTS = int(os.environ.get("ECO_PRIORITY_LAMPORTS", "50000"))   # 0.00005 SOL
-ECO_PRIORITY_LEVEL = os.environ.get("ECO_PRIORITY_LEVEL", "medium")             # medium|high|veryHigh
+# "high" since 2026-12-07 (his call). On "medium", landed eco trades paid only
+# 700-3,600 lamports of priority, and bursts of buys on a hot coin timed out
+# without ever reaching the chain (3 of 3 in one burst). The 0.00005 SOL cap
+# above is unchanged, so the most this can cost is still ~1 cent per trade.
+ECO_PRIORITY_LEVEL = os.environ.get("ECO_PRIORITY_LEVEL", "high")               # medium|high|veryHigh
 FEE_MODES = ("mev", "fast", "eco")
 
 # ---------------- pooled HTTP session ----------------
@@ -152,7 +159,7 @@ class _JupGateSession(requests.Session):
         self._g_lock = threading.Lock()
         self._g_bg = _collections.deque()
         self._g_hold_until = 0.0
-        self._g_stats = {"box": 0, "bg": 0, "held": 0, "429": 0}
+        self._g_stats = {"box": 0, "bg": 0, "prio": 0, "held": 0, "429": 0}
 
     def _is_box(self):
         try:
@@ -162,9 +169,20 @@ class _JupGateSession(requests.Session):
 
     def request(self, method, url, *a, **kw):
         box = self._is_box()
+        # TP/SL calibration + prewarm quotes (2026-10-12): never held back, but
+        # never holding others back either. The armed 3s price screen alone is
+        # 20/min, i.e. the whole background slice, so as background they would
+        # almost always be held; as box class every one would freeze background
+        # traffic for JUP_BOX_HOLD_S. The executor caps them (jup_quote_rpm).
+        try:
+            prio = bool(getattr(_RPC_CTX, "jup_prio", False))
+        except NameError:
+            prio = False
         now = time.time()
         with self._g_lock:
-            if box:
+            if prio and not box:
+                self._g_stats["prio"] += 1
+            elif box:
                 self._g_stats["box"] += 1
                 self._g_hold_until = now + JUP_BOX_HOLD_S
             else:
@@ -201,7 +219,7 @@ def _jup_stats_loop():
         try:
             st = _JUP_HTTP.take_stats()
             if any(st.values()):
-                print(f"[JUP] last 60s: box {st['box']}, background {st['bg']} "
+                print(f"[JUP] last 60s: box {st['box']}, tpsl {st['prio']}, background {st['bg']} "
                       f"(cap {JUP_BG_RPM}/min), held back {st['held']}, "
                       f"real 429s from Jupiter {st['429']}")
         except Exception:
@@ -237,6 +255,15 @@ def _keepalive_loop():
     hosts = [_ping(u) for u in dict.fromkeys([TRADE_RPC_URL] + _BG_ROTATE)] + [
         lambda: _HTTP.get("https://pumpportal.fun/", timeout=5),
         lambda: _HTTP.get("https://frontend-api-v3.pump.fun/coins/keepalive", timeout=5),
+        # 2026-10-12: the two hosts a TP/SL fire talks to were never warmed, so
+        # the first fire after a quiet spell paid a cold TLS handshake on
+        # Jupiter (quote + swap build) and again on Jito (send). _HTTP and
+        # _JUP_HTTP mount the SAME adapter, i.e. share one connection pool, so
+        # a keyless ping here warms the socket the keyed calls reuse -- and,
+        # keyless and on the bare host, it spends nothing from the org's
+        # 60/min key bucket.
+        lambda: _HTTP.get("https://api.jup.ag/", timeout=5),
+        lambda: _HTTP.get(JITO_SEND.split("/api/")[0] + "/", timeout=5),
     ]
     while True:
         for ping in hosts:
@@ -681,6 +708,15 @@ def rpc(method, params, trade=False):
     # get the same ordering; the background pool sits behind both as failover,
     # since a hard-rejected trade call is better retried than lost.
     urls = _trade_urls() if is_trade else _bg_urls()
+    if is_send and is_trade:
+        # 2026-12-07: _trade_urls() puts the background pool FIRST while
+        # on_fallback is set (up to 15 min after one trade READ fell off the
+        # key). Here the background pool is only the public RPC, which accepts
+        # sendTransaction and silently drops it. A send must name the staked
+        # key first, always; see the docstring above.
+        urls = list(dict.fromkeys([TRADE_RPC_URL] + _bg_urls()))
+    if is_send:
+        _RPC_CTX.last_send_host = None
     last = None
     for i, url in enumerate(urls):
         more = i + 1 < len(urls)
@@ -718,6 +754,10 @@ def rpc(method, params, trade=False):
             if url == PUBLIC_RPC and is_send:
                 print("[RPC] *** SEND WENT OUT OVER PUBLIC RPC *** "
                       "unstaked — confirm before assuming it landed")
+            if is_send:
+                # read back by execute_swap (same thread) into the trade row,
+                # so a send that fell to public RPC is visible per trade
+                _RPC_CTX.last_send_host = _rpc_host(url)
             return out["result"]
         except Exception as e:
             last = e
@@ -1472,7 +1512,68 @@ def sign_and_send(swap_tx_b64, mev_protect=True):
         signed_b64,
         {"encoding": "base64", "skipPreflight": True, "maxRetries": 3},
     ])
+    _rebroadcast(signed_b64, sig)
     return sig, False
+
+
+# ---------------- rebroadcast (2026-12-08) ----------------
+# Each trade used to be sent ONCE. On 12-08, 12 of 40 orders (6 sells) never
+# reached the chain at all: getSignatureStatuses with history = null for every
+# one, while the ones that landed did so in 0.7-4s. The drop rate climbed
+# 11% (12-03) -> 17% (12-06) -> 28% (12-07/08). Re-sending the SAME signed
+# transaction every REBROADCAST_S until it settles is the standard fix and is
+# free: one signature can only execute once, so a duplicate copy is dropped by
+# the network, never filled twice, and the fee is paid once.
+# 12-08: he wants cheapest AND fastest. Extra copies cost no SOL (fee is paid
+# once) and only a few RPC credits, so: fan the first copy out to every Helius
+# key at once (different keys reach the leader by different paths), then
+# re-send once a second, rotating keys. Never public RPC: it drops sends.
+REBROADCAST_S = float(os.environ.get("REBROADCAST_S", "1.0"))
+REBROADCAST_FOR_S = float(os.environ.get("REBROADCAST_FOR_S", "40"))
+_SETTLED = {}           # sig -> time confirm() reached a terminal status
+
+
+def _rebroadcast(signed_b64, sig):
+    if not sig or REBROADCAST_S <= 0:
+        return
+    sellbox = getattr(_RPC_CTX, "sellbox", False)   # thread-local: carry it over
+    keys = [u for u in RPC_URLS if "helius" in u]
+    if sellbox or not SELLBOX_ONLY_RPC:
+        keys = list(dict.fromkeys([TRADE_RPC_URL] + keys))
+    keys = [u for u in keys if u and u != PUBLIC_RPC]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+            "params": [signed_b64, {"encoding": "base64", "skipPreflight": True,
+                                    "maxRetries": 0}]}
+
+    def push(url):
+        try:
+            _HTTP.post(url, json=body, timeout=4)
+            return 1
+        except Exception:
+            return 0
+
+    def run():
+        t0, n = time.time(), 0
+        # instant fan-out to every key except the one that took the first copy
+        fan = [u for u in keys if u != TRADE_RPC_URL] or keys
+        for u in fan:
+            threading.Thread(target=push, args=(u,), daemon=True).start()
+        n += len(fan)
+        i = 0
+        while keys and time.time() - t0 < REBROADCAST_FOR_S:
+            time.sleep(REBROADCAST_S)
+            if sig in _SETTLED:
+                break
+            n += push(keys[i % len(keys)])
+            i += 1
+        if n:
+            print("[SEND] extra copies %s x%d -> %s" % (
+                sig[:8], n, "settled" if sig in _SETTLED else "no status after %ds" % REBROADCAST_FOR_S))
+        cutoff = time.time() - 600
+        for k in [k for k, v in list(_SETTLED.items()) if v < cutoff]:
+            _SETTLED.pop(k, None)
+
+    threading.Thread(target=run, daemon=True, name="rebroadcast").start()
 
 
 def confirm(sig, timeout_s=45):
@@ -1489,10 +1590,15 @@ def confirm(sig, timeout_s=45):
             st = None
         if st:
             if st.get("err"):
+                _SETTLED[sig] = time.time()
                 return "failed", st["err"]
             if st.get("confirmationStatus") in ("confirmed", "finalized"):
+                _SETTLED[sig] = time.time()
                 return "confirmed", None
+            if st.get("confirmationStatus") == "processed":
+                _SETTLED.setdefault(sig, time.time())   # in a block: stop re-sending
         time.sleep(0.3)   # slots are ~0.4s; 0.5s overshot a landed tx by half a slot
+    _SETTLED[sig] = time.time()
     return "timeout", None
 
 
@@ -1512,6 +1618,45 @@ _mint_locks_guard = threading.Lock()
 def mint_lock(mint):
     with _mint_locks_guard:
         return _mint_locks.setdefault(mint, threading.Lock())
+
+
+# ---------------- in-flight sells (2026-12-07) ----------------
+# mint_lock alone was not enough. Sells are FAST-ACK (wait=False), so the lock
+# is released the moment a sell is SENT, not when it LANDS. A second sell of
+# the same coin a second later read the balance before the first had landed,
+# sized itself off tokens already on their way out, and reverted on-chain with
+# Jupiter 6024 InsufficientFunds. All 4 failed sells in the 14 days to
+# 2026-12-07 were exactly that: same coin, same side, within 5s.
+#
+# So each sell registers itself here until it resolves, and the next sell of
+# that coin waits (bounded) for it before reading the balance. The second
+# click takes a second or two longer and sells the right amount.
+_sell_inflight = {}
+_sell_inflight_guard = threading.Lock()
+SELL_WAIT_S = 12.0
+
+
+def _sell_begin(mint):
+    ev = threading.Event()
+    with _sell_inflight_guard:
+        _sell_inflight[mint] = ev
+    return ev
+
+
+def _sell_wait_prior(mint, timeout=SELL_WAIT_S):
+    """Block until the last sell of this mint has resolved (or timeout).
+    Returns seconds waited, for the order log."""
+    with _sell_inflight_guard:
+        ev = _sell_inflight.get(mint)
+    if ev is None or ev.is_set():
+        return 0.0
+    t0 = time.time()
+    ev.wait(timeout)
+    # confirm() returns at "confirmed" and token_balance reads at "confirmed",
+    # but they can hit different nodes; one slot of slack keeps the size read
+    # from landing on a node a slot behind.
+    time.sleep(0.4)
+    return round(time.time() - t0, 2)
 
 
 def _chain_fill(sig, mint, side, tries=4):
@@ -1584,10 +1729,51 @@ def _chain_fill(sig, mint, side, tries=4):
         return None
 
 
+def _trade_info(meta, input_mint, output_mint, slippage_bps, dynamic_slippage,
+                mode, via_jito, tip, quote, quote_reused, send_s):
+    """The journal fields describing HOW a trade was sent (see execute_swap)."""
+    return {
+        "source": meta.get("source"),
+        "setup": meta.get("setup"),
+        "sell_pct": meta.get("sell_pct"),
+        "symbol": (_sym_cache.get(output_mint if input_mint == SOL_MINT
+                                  else input_mint) or {}).get("symbol"),
+        "slippage_bps": int(slippage_bps) if slippage_bps is not None else None,
+        "dyn_slip": bool(dynamic_slippage),
+        "fee_mode": mode,
+        "sent_via": "jito" if via_jito else "rpc",
+        "tip_sol": round(tip / 1e9, 6) if tip else None,
+        "price_impact_pct": quote.get("priceImpactPct"),
+        "quote_out": quote.get("outAmount"),
+        "quote_reused": quote_reused,
+        "route": "+".join(((h.get("swapInfo") or {}).get("label") or "?")
+                          for h in (quote.get("routePlan") or [])) or None,
+        "send_s": round(send_s, 3),
+    }
+
+
 def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
                  mev_protect=True, dynamic_slippage=False, wait=True,
-                 fee_mode=None, on_status=None):
+                 fee_mode=None, on_status=None, quote=None, journal=True,
+                 meta=None):
     """Quote -> build -> sign+send -> confirm.
+
+    meta: who placed this trade and why, copied into the journal row:
+           source ("popout" / "dashboard" / "tpsl"), setup (his pullback /
+           breakout label from the popout, or None), sell_pct. Added
+           2026-12-07: before it, a manual exit and a TP/SL fire looked
+           identical in trades.jsonl, and the setup was not recorded at all.
+
+    journal=False: write no trade-journal row and no context snapshot. Only the
+           two-step sell uses it: each of its legs alone is NOT a SOL trade
+           (leg 1 is coin -> pair token, and would be booked as a "sell" whose
+           SOL is really the pair token's raw amount), so _two_hop_sell writes
+           the single true row itself once both legs are known.
+
+    quote: a quoteResponse already in hand (a TP/SL prewarm). Sent as-is, so
+           the fire skips one Jupiter round trip and one call from the 60/min
+           bucket. The caller vouches that it is for exactly this pair, size
+           and slippage; see _TpslDeps._sell.
 
     wait=True  (default): block on confirm() and return the real confirmed/failed
                status. Used by the manual dashboard (api_buy/api_sell) whose "ok"
@@ -1600,14 +1786,37 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
     """
     t0 = time.time()
     mode = resolve_fee_mode(fee_mode, mev_protect)
-    quote = jup_quote(input_mint, output_mint, amount_raw, slippage_bps)
+    quote_reused = quote is not None
+    if quote is None:
+        quote = jup_quote(input_mint, output_mint, amount_raw, slippage_bps)
     swap_tx, tip = jup_swap_tx(quote, mev_protect, dynamic_slippage, mode)
     # Only "mev" goes to the block engine — an eco tx carries a priority fee and
     # no tip instruction, so a Jito send would just be a bundle nobody picks up.
     sig, via_jito = sign_and_send(swap_tx, mode == "mev")
     send_ts = round(time.time(), 3)
+    sent_host = "jito" if via_jito else getattr(_RPC_CTX, "last_send_host", None)
+    meta = dict(meta or {})
+    # Everything below is what this trade was actually sent WITH, so a later
+    # look at "why did that one slip" has the settings, not a guess at them.
+    # The tx is ALREADY SENT here: nothing below may raise, or the caller
+    # would see an error for a trade that is in flight.
+    try:
+        trade_info = _trade_info(meta, input_mint, output_mint, slippage_bps,
+                                 dynamic_slippage, mode, via_jito, tip, quote,
+                                 quote_reused, send_ts - t0)
+    except Exception:
+        trade_info = {"source": meta.get("source"), "setup": meta.get("setup")}
+    trade_info["sent_host"] = sent_host
 
     def _journal(status, err=None):
+        if journal:
+            # seconds from send to a final status; taken BEFORE the chain-fill
+            # read so it measures landing, not our own bookkeeping
+            land_s = round(time.time() - send_ts, 2)
+            _journal_row(status, err, land_s)
+        _after_fill(status, err)
+
+    def _journal_row(status, err=None, land_s=None):
         try:  # trade journal for the PnL dashboard
             side = "buy" if input_mint == SOL_MINT else "sell"
             mint = output_mint if side == "buy" else input_mint
@@ -1642,15 +1851,8 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
                 # slippage was journalled as a bare "failed" and the reason had
                 # to be dug out of the chain by hand afterwards.
                 "err": (json.dumps(err) if err else None),
+                **trade_info, "land_s": land_s,
             })
-        except Exception:
-            pass
-        # A new/changed position must be protected within seconds, not at the
-        # next slow holdings sweep. Safe to call even when the executor is
-        # disarmed or absent.
-        try:
-            if TPSL is not None:
-                TPSL.refresh_holdings("post-fill")
         except Exception:
             pass
         # Snapshot the market state and price action around this fill while it
@@ -1661,7 +1863,19 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
                 CTX.record_fill(sig=sig, mint=mint, side=side, ts=send_ts,
                                 sol=sol, token_raw=token_raw,
                                 symbol=(_sym_cache.get(mint) or {}).get("symbol"),
-                                fee_mode=mode, status=status)
+                                fee_mode=mode, status=status,
+                                setup=meta.get("setup"),
+                                source=meta.get("source"))
+        except Exception:
+            pass
+
+    def _after_fill(status, err=None):
+        # A new/changed position must be protected within seconds, not at the
+        # next slow holdings sweep. Safe to call even when the executor is
+        # disarmed or absent.
+        try:
+            if TPSL is not None:
+                TPSL.refresh_holdings("post-fill")
         except Exception:
             pass
         # Tell the caller how it actually ended. The TP/SL executor uses this to
@@ -1680,9 +1894,22 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
         # confirm off-thread; journal is written by the thread once it resolves,
         # so the row still lands exactly once with the true status (no duplicate).
         status, err = "submitted", None
-        threading.Thread(
-            target=lambda: _journal(*confirm(sig)), daemon=True
-        ).start()
+        # _RPC_CTX is thread-local, so a new thread starts UNtagged even when
+        # the sell box fired this swap. Untagged, confirm() polled public RPC,
+        # which answered "pending" for buys that landed in ~1s, so it ran out
+        # its 45s and journalled "timeout" — and the post-fill holdings refresh
+        # inside _journal waited all 45s too. That was the sell box not
+        # showing a fresh buy (2026-10-12, moo-nero). Carry the tag across.
+        sellbox = bool(getattr(_RPC_CTX, "sellbox", False))
+
+        def _confirm_and_journal():
+            if sellbox:
+                with sellbox_scope():
+                    _journal(*confirm(sig))
+            else:
+                _journal(*confirm(sig))
+
+        threading.Thread(target=_confirm_and_journal, daemon=True).start()
 
     return {
         "signature": sig,
@@ -1691,6 +1918,7 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
         "outAmount": quote.get("outAmount"),
         "priceImpactPct": quote.get("priceImpactPct"),
         "sent_via": "jito" if via_jito else "rpc",
+        "sent_host": sent_host,
         "fee_mode": mode,
         "tip_sol": round(tip / 1e9, 6) if tip else None,
         # what we ASKED for, not what landed — Jupiter's estimate is usually
@@ -1699,6 +1927,7 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
                         round((ECO_PRIORITY_LAMPORTS if mode == "eco"
                                else MAX_PRIORITY_LAMPORTS) / 1e9, 6)),
         "elapsed_s": round(time.time() - t0, 2),
+        "quote_reused": quote_reused,
         "solscan": f"https://solscan.io/tx/{sig}",
     }
 
@@ -4084,35 +4313,169 @@ class _TpslDeps:
         out = int(q.get("outAmount") or 0)
         return (out / 1e9) if out > 0 else None
 
-    def sell(self, mint, pct, slippage_bps, fee_mode):
+    # ---- on-chain trigger + prewarm (2026-10-12, see chainpx.py) ----
+    sell_accepts_quote = True
+
+    def quote_full(self, mint, amount_raw, slippage_bps=None):
+        """quote_sol, plus what the executor needs to (a) send this exact
+        quote on a fire and (b) calibrate the on-chain curve price.
+
+        Fetched at the SELL's slippage, not the trader default: the swap takes
+        its minimum-out from the quoteResponse, so a warm quote is only
+        sendable if it was asked for at the slippage the fire would use.
+
+        ratio is set only when Jupiter routes 100% through ONE hop and that hop
+        is this mint's bonding curve -- i.e. the curve is SOL-paired and the
+        formula in chainpx applies. Measured 0.9875 (the 1.25% fee); anything
+        far from that means the two numbers are not describing the same trade.
+        """
+        amount_raw = int(amount_raw)
+        if amount_raw <= 0:
+            return None
+        # Priority lane, not box class: see _JupGateSession.request. Box class
+        # would freeze all background Jupiter traffic after every prewarm.
+        _RPC_CTX.jup_prio = True
+        try:
+            q = jup_quote(mint, SOL_MINT, amount_raw,
+                          int(slippage_bps or SLIPPAGE_BPS), timeout=2.0)
+        finally:
+            _RPC_CTX.jup_prio = False
+        out = int(q.get("outAmount") or 0)
+        if out <= 0:
+            return None
+        ratio = None
+        if CHAIN is not None:
+            rp = q.get("routePlan") or []
+            curve = CHAIN.curve_of(mint)
+            if (len(rp) == 1 and curve
+                    and (rp[0].get("swapInfo") or {}).get("ammKey") == curve
+                    and int(rp[0].get("percent") or 100) == 100):
+                g = CHAIN.gross_lamports(mint, amount_raw)
+                if g and g[0] > 0:
+                    r = out / g[0]
+                    if 0.95 <= r <= 1.0:
+                        ratio = r
+        return {"sol": out / 1e9, "quote": q, "ratio": ratio}
+
+    def chain_gross(self, mint, amount_raw):
+        if CHAIN is None:
+            return None
+        return CHAIN.gross_lamports(mint, int(amount_raw or 0))
+
+    def chain_watch(self, mints):
+        if CHAIN is not None:
+            CHAIN.watch(mints)
+
+    def chain_on_update(self, fn):
+        if CHAIN is not None:
+            CHAIN.on_update(fn)
+
+    def sell(self, mint, pct, slippage_bps, fee_mode, quote=None):
         # A TP/SL fire is a sell the box armed: it gets the scarce key.
         with sellbox_scope():
-            return self._sell(mint, pct, slippage_bps, fee_mode)
+            return self._sell(mint, pct, slippage_bps, fee_mode, quote)
 
-    def _sell(self, mint, pct, slippage_bps, fee_mode):
+    def _sell(self, mint, pct, slippage_bps, fee_mode, quote=None):
+        t_req = time.time()
+        # Same rule as api_sell: never size off a balance that an earlier,
+        # still-landing sell of this coin is about to take. Blocking here is
+        # safe, tpsl._fire runs every sell on its own thread.
+        waited = _sell_wait_prior(mint)
         raw, ui, _ = token_balance(mint)
         amount = raw if pct >= 100 else int(raw * pct / 100)
         if amount <= 0:
+            _order_log("tpsl_sell", {"mint": mint, "pct": pct}, ok=False,
+                       error="no balance to sell", waited_s=waited, t0=t_req)
             raise ValueError("no balance to sell")
+        if waited and quote is not None:
+            quote = None    # sized off a pre-wait snapshot; re-quote at the real size
+        # The warm quote is only sendable if it describes EXACTLY this swap:
+        # the live balance (not the snapshot it was sized from), this mint into
+        # SOL, at this slippage. Anything else and the fire re-quotes, which is
+        # merely the old speed, never a wrong-size sell.
+        if quote is not None:
+            try:
+                ok = (int(quote.get("inAmount") or -1) == amount
+                      and quote.get("inputMint") == mint
+                      and quote.get("outputMint") == SOL_MINT
+                      and int(quote.get("slippageBps") or -1)
+                      == int(slippage_bps or SLIPPAGE_BPS))
+            except (TypeError, ValueError, AttributeError):
+                ok = False
+            if not ok:
+                quote = None
 
-        def settled(status, err):
+        ev = _sell_begin(mint)
+        req = {"mint": mint, "pct": pct, "slippageBps": slippage_bps,
+               "feeMode": fee_mode}
+
+        def settled(status, err, sig=None):
             # THE HALF THAT WAS MISSING. wait=False returns at "submitted", so
             # without this the executor never learned that a sell reverted --
             # it kept the side latched as fired while still holding the whole
             # position. Three of the five fires on 2026-08-13 went that way.
+            ev.set()          # the next sell of this coin may size now
             try:
                 if TPSL is not None:
-                    TPSL.sell_settled(mint, status, err)
+                    TPSL.sell_settled(mint, status, err, sig=sig)
             except Exception:
                 pass
 
         # wait=False for the same reason the sniper uses it: never block the
         # decision loop for up to 45s on confirmation. The journal row still
         # lands with the true status from the confirm thread.
-        return execute_swap(mint, SOL_MINT, amount,
-                            int(slippage_bps or SLIPPAGE_BPS),
-                            mev_protect=(fee_mode == "mev"),
-                            wait=False, fee_mode=fee_mode, on_status=settled)
+        slip = int(slippage_bps or SLIPPAGE_BPS)
+        meta = {"source": "tpsl", "sell_pct": pct}
+        try:
+            res = execute_swap(mint, SOL_MINT, amount, slip,
+                               mev_protect=(fee_mode == "mev"),
+                               wait=False, fee_mode=fee_mode, on_status=settled,
+                               quote=quote, meta=meta)
+            _order_log("tpsl_sell", req, ok=True, res=res, waited_s=waited,
+                       amount=amount, t0=t_req)
+            return res
+        except Exception as e:
+            if not (_is_no_route(e) and "quote failed" in str(e).lower()):
+                ev.set()
+                _order_log("tpsl_sell", req, ok=False, error=str(e),
+                           waited_s=waited, amount=amount, t0=t_req)
+                raise
+        # No route to SOL, and the quote failed before anything was signed:
+        # sell through the pair token, as api_sell does. This BLOCKS until both
+        # legs settle, which is safe here: tpsl._fire runs each sell on its own
+        # thread, so no other position waits on it. Raising (no two-step path
+        # either) reaches _fire's send_fail branch, which unlatches the side.
+        try:
+            res = _two_hop_sell(mint, amount, slip, fee_mode == "mev", False,
+                                fee_mode, meta=meta)
+        except Exception as e:
+            ev.set()
+            _order_log("tpsl_sell", req, ok=False, error=str(e), route="2hop",
+                       waited_s=waited, amount=amount, t0=t_req)
+            raise
+        _order_log("tpsl_sell", req, ok=res.get("ok"), res=res, waited_s=waited,
+                   amount=amount, t0=t_req)
+        sig = res.get("signature")
+        if res.get("ok"):
+            settled("confirmed", None, sig=sig)
+        elif res.get("status") == "partial":
+            # The COIN is gone (step 1 landed); only the pair token is left,
+            # and it has no buy basis, so TP/SL will not guard it. Report the
+            # coin's exit as done, so the side does not re-fire into an empty
+            # balance, and say plainly where the money is. The coin left in
+            # step 1, so that is the signature this exit settles on.
+            settled("confirmed", None, sig=res.get("sig_leg1") or sig)
+            try:
+                if TPSL is not None:
+                    TPSL.event("2-STEP SELL %s: step 2 failed, holding %s now, "
+                               "NOT protected by TP/SL: sell it from the box"
+                               % ((_sym_cache.get(mint) or {}).get("symbol") or mint[:6],
+                                  res.get("bridge")), "error")
+            except Exception:
+                pass
+        else:
+            settled(res.get("status") or "failed", res.get("error"), sig=sig)
+        return res
 
     def lock(self, mint):
         return mint_lock(mint)
@@ -4125,7 +4488,14 @@ class _TpslDeps:
 
 
 def tpsl_start():
-    global TPSL
+    global TPSL, CHAIN
+    if CHAIN is None and os.environ.get("TPSL_CHAIN", "1") == "1":
+        # Public websocket + background-class poller: costs neither Jupiter
+        # budget nor the scarce RPC key. See chainpx.py for the measurements.
+        CHAIN = _chainpx_mod.CurveFeed(
+            lambda m, p: rpc(m, p),
+            os.environ.get("CHAIN_WS_URL", "wss://api.mainnet-beta.solana.com"))
+        CHAIN.start()
     if TPSL is None:
         # price_every_s is the cheap batched screen; tick_every_s is how often a
         # near-threshold position is re-decided off a live quote. Jupiter's
@@ -4146,7 +4516,8 @@ def api_tpsl():
     # from the server's answer rather than from a local variable. The dangerous
     # confusion runs both ways: spending real SOL while believing it is paper,
     # and believing a stop-loss exists on a position that only paper holds.
-    return jsonify({**TPSL.status(), "book": "live"})
+    return jsonify({**TPSL.status(), "book": "live",
+                    "chain": CHAIN.status() if CHAIN is not None else None})
 
 
 # ---------------- paper book ----------------
@@ -5276,6 +5647,7 @@ def api_token(mint):
 @app.route("/api/buy", methods=["POST"])
 def api_buy():
     d = request.json or {}
+    t_req = time.time()
     try:
         require_wallet()
         mint = d["mint"].strip()
@@ -5294,15 +5666,238 @@ def api_buy():
                            mev_protect=bool(d.get("mev", True)),
                            dynamic_slippage=bool(d.get("dynSlip", False)),
                            wait=bool(d.get("wait", False)),
-                           fee_mode=d.get("feeMode"))
-        return jsonify({"ok": res["status"] in ("confirmed", "submitted"), **res})
+                           fee_mode=d.get("feeMode"),
+                           meta={"source": _request_source(),
+                                 "setup": _clean_setup(d.get("setup"))})
+        ok = res["status"] in ("confirmed", "submitted")
+        _order_log("buy", d, ok=ok, res=res, t0=t_req)
+        return jsonify({"ok": ok, **res})
     except Exception as e:
+        _order_log("buy", d, ok=False, error=str(e), t0=t_req)
         return jsonify({"ok": False, "error": str(e)}), 400
+
+
+# ---------------- two-step sell (coin -> pair token -> SOL) ----------------
+# Some launchpad curves are paired with ANOTHER token instead of SOL (2026-12-06:
+# MIM's only pool was a pump.fun curve against BITCOINER). Jupiter quotes each
+# hop -- MIM -> BITCOINER and BITCOINER -> SOL -- but will not chain them, so a
+# coin -> SOL sell came back NO_ROUTES_FOUND every time, retry or not. When
+# that happens, sell into the pair token, then sell what actually landed into
+# SOL. Two transactions, two fees, and for a few seconds you hold the pair
+# token: if leg 2 fails, the reply says so plainly and the pair token shows up
+# in the box as its own holding (it routes to SOL, so it sells normally).
+
+# ---------------- order log (2026-12-07) ----------------
+# trades.jsonl only gets a row once a transaction has a signature. Everything
+# that failed BEFORE that (quote errors, rate limits, "no balance", insufficient
+# SOL, a send the RPC rejected) left no trace anywhere but the popout's own
+# on-screen log, so "why do my orders error" had no data to answer it with.
+# orders.jsonl records every buy/sell REQUEST and how it ended, plus errors the
+# popout itself hit (POSTed to /api/clientlog).
+ORDERS_PATH = os.path.join(HERE, "orders.jsonl")
+
+
+def _order_log(kind, req=None, ok=None, res=None, error=None, t0=None, **extra):
+    """Append one order-log row. NEVER raises: it runs after a trade may
+    already be in flight, and an exception here would turn a sent order into
+    an error on screen, inviting a second click."""
+    try:
+        req = req if isinstance(req, dict) else {}
+        res = res if isinstance(res, dict) else {}
+        row = {
+            "ts": round(time.time(), 3), "kind": kind, "ok": ok,
+            "source": _request_source() if kind in ("buy", "sell") else None,
+            "mint": (req.get("mint") or "").strip() or None,
+            "sol": req.get("sol"), "pct": req.get("pct"),
+            "setup": _clean_setup(req.get("setup")),
+            "slippage_bps": req.get("slippageBps"), "fee_mode": req.get("feeMode"),
+            "sig": res.get("signature"), "status": res.get("status"),
+            "route": res.get("route"), "sent_host": res.get("sent_host"),
+            "error": (str(error)[:500] if error else res.get("error")),
+            "elapsed_s": round(time.time() - t0, 3) if t0 else None,
+        }
+        row.update(extra)
+        _append_jsonl(ORDERS_PATH, row)
+    except Exception:
+        pass
+
+
+SETUPS = ("pullback", "breakout")
+
+
+def _clean_setup(v):
+    """His setup label from the popout toggle, or None. Anything else is
+    dropped rather than stored, so the column only ever holds known labels."""
+    v = (str(v).strip().lower() if v else "")
+    return v if v in SETUPS else None
+
+
+def _request_source():
+    """popout or dashboard, from the X-Sellbox header the popout sends."""
+    return "popout" if getattr(_RPC_CTX, "sellbox", False) else "dashboard"
+
+
+def _is_no_route(e):
+    low = str(e).lower()
+    return any(k in low for k in ("no route", "not tradable", "could not find"))
+
+
+def _pair_tokens(mint):
+    """Tokens this coin's pools trade against, other than SOL, deepest first.
+
+    DexScreener is only used to NAME the pair token here. Every amount and
+    price still comes from Jupiter quotes and the chain (see the memory note on
+    why DexScreener prices must not drive trades)."""
+    r = _HTTP.get(f"https://api.dexscreener.com/latest/dex/tokens/{mint}", timeout=8)
+    pairs = (r.json() or {}).get("pairs") or []
+    seen, out = set(), []
+    for p in sorted(pairs, key=lambda p: -float(((p.get("liquidity") or {}).get("usd")) or 0)):
+        if p.get("chainId") != "solana":
+            continue
+        base, quote = p.get("baseToken") or {}, p.get("quoteToken") or {}
+        other = (quote if base.get("address") == mint
+                 else base if quote.get("address") == mint else None)
+        if not other or other.get("address") in (None, SOL_MINT, mint) \
+                or other["address"] in seen:
+            continue
+        seen.add(other["address"])
+        out.append((other["address"], other.get("symbol") or other["address"][:6]))
+    return out
+
+
+def _two_hop_sell(mint, amount, slippage_bps, mev_protect, dynamic_slippage, fee_mode,
+                  meta=None):
+    """Sell `amount` raw of `mint` to SOL through its pair token. Blocks until
+    both legs settle (the second leg's size is whatever the first one really
+    delivered, so it cannot be sent before the first confirms).
+
+    Returns the dict api_sell sends to the popout. Never raises after leg 1 has
+    been sent: from that point the wallet has changed, and the reply must say
+    exactly where the money is."""
+    t0 = time.time()
+    try:
+        cands = _pair_tokens(mint)
+    except Exception as e:
+        raise RuntimeError(f"no SOL pool, and the pool lookup failed: {str(e)[:120]}")
+    if not cands:
+        raise RuntimeError("no SOL pool for this coin and no other pool found to sell through")
+
+    # Prove BOTH hops route before anything is sent, so a dead second hop can
+    # never strand the money in the pair token.
+    bridge = sym = q1 = None
+    why = []
+    for addr, s in cands[:3]:
+        try:
+            q1_try = jup_quote(mint, addr, amount, slippage_bps)
+            jup_quote(addr, SOL_MINT, int(q1_try["outAmount"]), slippage_bps)
+            bridge, sym, q1 = addr, s, q1_try
+            break
+        except Exception as e:
+            why.append(f"{s}: {str(e)[:80]}")
+    if bridge is None:
+        raise RuntimeError("no SOL pool, and no two-step path through "
+                           + "; ".join(why))
+    coin_sym = (_sym_cache.get(mint) or {}).get("symbol") or mint[:6]
+    print(f"[2HOP] {coin_sym}: no direct SOL route, selling via {sym} ({bridge[:8]}...)")
+
+    def journal(status, sig, sol=None, fill="quote", err=None, leg1=None):
+        try:
+            _append_jsonl(TRADES_PATH, {
+                "ts": round(time.time(), 3), "wallet": PUBKEY, "side": "sell",
+                "mint": mint, "sol": sol, "token_raw": amount, "sig": sig,
+                "status": status, "fill": fill, "quote_drift": None,
+                "err": err, "route": f"2hop:{sym}:{bridge}", "sig_leg1": leg1,
+                "source": (meta or {}).get("source"),
+                "sell_pct": (meta or {}).get("sell_pct"),
+                "symbol": coin_sym, "slippage_bps": int(slippage_bps),
+                "fee_mode": fee_mode,
+            })
+        except Exception:
+            pass
+
+    # ---- leg 1: coin -> pair token. The quote above is under a second old,
+    # so it is sent as-is (same as a TP/SL prewarm) and saves a Jupiter call.
+    pre_bridge = token_balance(bridge)[0]
+    with mint_lock(bridge):
+        leg1 = execute_swap(mint, bridge, amount, slippage_bps,
+                            mev_protect=mev_protect, dynamic_slippage=dynamic_slippage,
+                            wait=True, fee_mode=fee_mode, quote=q1, journal=False)
+        sig1 = leg1["signature"]
+        if leg1["status"] != "confirmed":
+            journal(leg1["status"], sig1, err=leg1.get("error"))
+            return {**leg1, "ok": False, "route": "2hop", "bridge": sym,
+                    "error": f"step 1 of 2 ({coin_sym} -> {sym}) did not land "
+                             f"({leg1['status']}): {leg1.get('error') or 'no detail'}. "
+                             f"Nothing was sold; you still hold {coin_sym}.",
+                    "elapsed_s": round(time.time() - t0, 2)}
+
+        # What leg 1 REALLY delivered: read off the landed tx, else the balance
+        # delta (balance is read at "confirmed", so allow a moment to catch up).
+        got = ((_chain_fill(sig1, bridge, "buy") or {}).get("token_raw") or 0)
+        for _ in range(5):
+            if got > 0:
+                break
+            time.sleep(0.6)
+            got = token_balance(bridge)[0] - pre_bridge
+        if got <= 0:
+            journal("bridged", sig1, err="leg 2 not sent: leg 1 delivery unreadable", leg1=sig1)
+            return {**leg1, "ok": False, "status": "partial", "route": "2hop", "bridge": sym, "sig_leg1": sig1,
+                    "error": f"step 1 landed ({coin_sym} -> {sym}) but the {sym} received "
+                             f"could not be read, so step 2 was NOT sent. You now hold "
+                             f"{sym}: sell it from the box, it routes to SOL.",
+                    "elapsed_s": round(time.time() - t0, 2)}
+
+        # ---- leg 2: pair token -> SOL, fresh quote at the real size. One retry,
+        # because a slippage revert here is the common failure and a re-quote
+        # usually clears it.
+        leg2, last_err = None, None
+        for attempt in range(2):
+            try:
+                leg2 = execute_swap(bridge, SOL_MINT, got, slippage_bps,
+                                    mev_protect=mev_protect,
+                                    dynamic_slippage=dynamic_slippage,
+                                    wait=True, fee_mode=fee_mode, journal=False)
+                if leg2["status"] == "confirmed":
+                    break
+                last_err = leg2.get("error") or leg2["status"]
+            except Exception as e:
+                leg2, last_err = None, str(e)[:160]
+
+    if leg2 is None or leg2["status"] != "confirmed":
+        journal("bridged", sig1, err=f"leg 2 failed: {last_err}", leg1=sig1)
+        base = leg2 or leg1
+        return {**base, "ok": False, "status": "partial", "route": "2hop", "bridge": sym, "sig_leg1": sig1,
+                "signature": (leg2 or leg1)["signature"],
+                "solscan": (leg2 or leg1)["solscan"],
+                "error": f"step 1 landed: sold {coin_sym} for {sym}. Step 2 "
+                         f"({sym} -> SOL) failed twice: {last_err}. You now hold "
+                         f"{sym}: sell it from the box, it routes to SOL.",
+                "elapsed_s": round(time.time() - t0, 2)}
+
+    real = _chain_fill(leg2["signature"], bridge, "sell")
+    sol = real["sol"] if real and real.get("sol") else int(leg2.get("outAmount") or 0) / 1e9
+    journal("confirmed", leg2["signature"], sol=sol,
+            fill="chain" if real else "quote", leg1=sig1)
+    try:
+        if CTX is not None:
+            CTX.record_fill(sig=leg2["signature"], mint=mint, side="sell",
+                            ts=round(time.time(), 3), sol=sol, token_raw=amount,
+                            symbol=coin_sym, fee_mode=leg2.get("fee_mode"),
+                            status="confirmed",
+                            source=(meta or {}).get("source"))
+    except Exception:
+        pass
+    print(f"[2HOP] {coin_sym} -> {sym} -> SOL done: {sol:.6f} SOL")
+    return {**leg2, "ok": True, "route": "2hop", "bridge": sym,
+            "sol_out": round(sol, 9), "sig_leg1": sig1,
+            "note": f"2-step sell via {sym}: got {sol:.4f} SOL (step 1 tx {sig1[:8]}...)",
+            "elapsed_s": round(time.time() - t0, 2)}
 
 
 @app.route("/api/sell", methods=["POST"])
 def api_sell():
     d = request.json or {}
+    t_req = time.time()
     try:
         require_wallet()
         mint = d["mint"].strip()
@@ -5313,20 +5908,48 @@ def api_sell():
             raise ValueError("pct must be in (0, 100]")
         # The balance read and the swap must be ATOMIC per mint, or a TP/SL fire
         # landing between them sizes this swap off tokens that are already gone.
-        # See mint_lock().
+        # See mint_lock(). And the read must come AFTER any earlier sell of this
+        # coin has landed; see _sell_wait_prior().
         with mint_lock(mint):
+            waited = _sell_wait_prior(mint)
             raw, ui, _ = token_balance(mint)
             amount = raw if pct >= 100 else int(raw * pct / 100)
             if amount <= 0:
-                raise ValueError("no balance to sell")
-            res = execute_swap(mint, SOL_MINT, amount,
-                               int(d.get("slippageBps", SLIPPAGE_BPS)),
-                               mev_protect=bool(d.get("mev", True)),
-                               dynamic_slippage=bool(d.get("dynSlip", False)),
-                               wait=bool(d.get("wait", False)),  # fast-ack, see api_buy
-                               fee_mode=d.get("feeMode"))
-        return jsonify({"ok": res["status"] in ("confirmed", "submitted"), **res})
+                raise ValueError("no balance to sell" + (
+                    f" (waited {waited}s for your previous sell of this coin "
+                    f"to land; it took the rest)" if waited else ""))
+            slip = int(d.get("slippageBps", SLIPPAGE_BPS))
+            mev = bool(d.get("mev", True))
+            dyn = bool(d.get("dynSlip", False))
+            meta = {"source": _request_source(), "sell_pct": pct}
+            ev = _sell_begin(mint)
+            try:
+                res = execute_swap(mint, SOL_MINT, amount, slip,
+                                   mev_protect=mev, dynamic_slippage=dyn,
+                                   wait=bool(d.get("wait", False)),  # fast-ack, see api_buy
+                                   fee_mode=d.get("feeMode"), meta=meta,
+                                   on_status=lambda s, e: ev.set())
+            except Exception as e:
+                # The quote failed before anything was signed, so falling back
+                # cannot double-sell. Only "no route" falls back; every other
+                # error (rate limit, balance, slippage) is still the real answer.
+                if not (_is_no_route(e) and "quote failed" in str(e).lower()):
+                    ev.set()
+                    raise
+                try:
+                    res = _two_hop_sell(mint, amount, slip, mev, dyn,
+                                        d.get("feeMode"), meta=meta)
+                finally:
+                    ev.set()
+                _order_log("sell", d, ok=res.get("ok"), res=res, waited_s=waited,
+                           amount=amount, t0=t_req)
+                return jsonify(res)
+        ok = res["status"] in ("confirmed", "submitted")
+        _order_log("sell", d, ok=ok, res=res, waited_s=waited, amount=amount,
+                   t0=t_req)
+        return jsonify({"ok": ok, **res, "waited_s": waited})
     except Exception as e:
+        _order_log("sell", d, ok=False, error=str(e), t0=t_req)
         return jsonify({"ok": False, "error": str(e)}), 400
 
 
@@ -5576,11 +6199,148 @@ def index():
 @app.route("/popout")
 def popout():
     """Small standalone sell window. Opened with window.open() from the ASSET
-    INVENTORY header so the main tab is free to sit on gmgn/dexscreener."""
-    return POPOUT.replace("{{SLIP}}", str(SLIPPAGE_BPS / 100))
+    INVENTORY header so the main tab is free to sit on gmgn/dexscreener.
+    Re-read on every open (it is only fetched when a window opens), so a
+    popout.html edit no longer needs a trader restart; falls back to the copy
+    read at import if the file is mid-write or missing."""
+    try:
+        with open(os.path.join(HERE, "popout.html"), encoding="utf-8") as f:
+            html = f.read()
+    except OSError:
+        html = POPOUT
+    return html.replace("{{SLIP}}", str(SLIPPAGE_BPS / 100))
+
+
+# ---------------- trade box window opacity (2026-12-08) ----------------
+# A browser page cannot make its own window see-through, so the popout asks
+# the trader, which sets the Windows layered-window alpha on every visible
+# top-level window titled exactly "TRADE BOX" (the sellbox.bat Chrome window;
+# the dashboard's title is different). Floor 20% so it can never vanish.
+OPACITY_TITLE = "TRADE BOX"
+
+
+def _set_window_alpha(alpha):
+    if os.name != "nt":
+        return 0
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = ctypes.c_long
+    u.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF,
+                                             ctypes.c_ubyte, wintypes.DWORD]
+    a = max(51, min(255, int(round(alpha * 255))))
+    hits = []
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(h, _l):
+        if u.IsWindowVisible(h):
+            buf = ctypes.create_unicode_buffer(256)
+            u.GetWindowTextW(h, buf, 256)
+            if buf.value == OPACITY_TITLE:
+                hits.append(h)
+        return True
+
+    u.EnumWindows(proc(cb), 0)
+    for h in hits:
+        ex = u.GetWindowLongW(h, -20)
+        if not ex & 0x80000:
+            u.SetWindowLongW(h, -20, ex | 0x80000)
+        u.SetLayeredWindowAttributes(h, 0, a, 2)
+    return len(hits)
+
+
+@app.route("/api/opacity", methods=["POST"])
+def api_opacity():
+    try:
+        alpha = float((request.json or {}).get("alpha", 1))
+        return jsonify({"ok": True, "alpha": alpha, "windows": _set_window_alpha(alpha)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+
+@app.route("/api/clientlog", methods=["POST"])
+def api_clientlog():
+    """Errors the popout hit on ITS side (network failure reaching this
+    server, a confirm poll that timed out), which the server otherwise never
+    sees. Recorded in orders.jsonl as kind="client". Accepts only short text
+    fields; never trusted for anything but the log."""
+    d = request.json or {}
+    keep = {k: str(d.get(k))[:300] for k in
+            ("what", "label", "mint", "sig", "error", "book") if d.get(k)}
+    _order_log("client", {"mint": keep.get("mint")}, ok=False,
+               error=keep.get("error"), sig=keep.get("sig"),
+               what=keep.get("what"), label=keep.get("label"),
+               book=keep.get("book"))
+    return jsonify({"ok": True})
+
+
+class _ConsoleTee:
+    """Copy everything printed (stdout AND stderr) into trader_console.log,
+    each line timestamped. Added 2026-12-07: warnings like "SEND WENT OUT OVER
+    PUBLIC RPC" and every traceback went only to the console window and were
+    gone when it closed, so burst failures could not be diagnosed after the
+    fact. Rotates at 20 MB (one .1 kept). Written as UTF-8, and the console
+    write survives characters cp1252 cannot encode (see the memory note on the
+    trader crashing on a ◎ in print())."""
+    MAX = 20 * 1024 * 1024
+    PATH = os.path.join(HERE, "trader_console.log")
+    _lock = threading.Lock()
+
+    def __init__(self, orig, tag):
+        self.orig, self.tag, self._buf = orig, tag, ""
+
+    def write(self, s):
+        try:
+            self.orig.write(s)
+        except UnicodeEncodeError:
+            try:
+                enc = getattr(self.orig, "encoding", None) or "ascii"
+                self.orig.write(s.encode(enc, "replace").decode(enc))
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            with self._lock:
+                self._buf += s
+                if "\n" not in self._buf:
+                    return len(s)
+                *lines, self._buf = self._buf.split("\n")
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                if (os.path.exists(self.PATH)
+                        and os.path.getsize(self.PATH) > self.MAX):
+                    os.replace(self.PATH, self.PATH + ".1")
+                with open(self.PATH, "a", encoding="utf-8", errors="replace") as f:
+                    for ln in lines:
+                        # Flask logs every request to stderr, and the dashboard
+                        # polls constantly: successful request lines would bury
+                        # the warnings this file exists for. Failed requests
+                        # (4xx/5xx) are kept.
+                        if (ln.endswith('" 200 -') or ln.endswith('" 304 -')) \
+                                and '] "' in ln:
+                            continue
+                        f.write(f"{stamp} {self.tag} {ln}\n")
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self):
+        try:
+            self.orig.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self.orig, name)
 
 
 if __name__ == "__main__":
+    sys.stdout = _ConsoleTee(sys.stdout, "OUT")
+    sys.stderr = _ConsoleTee(sys.stderr, "ERR")
     print(f"wallet: {PUBKEY or 'none — create/unlock in the UI'}")
     print(f"vault:  {VAULT_PATH} ({len(_vault_load()['wallets'])} stored)")
     print(f"http://127.0.0.1:{PORT}")

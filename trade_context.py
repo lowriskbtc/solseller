@@ -61,9 +61,34 @@ PENDING_PATH = os.path.join(HERE, "_ctx_pending.json")
 # actually deciding over.
 FOLLOWUPS = [(300, "t+5m"), (1800, "t+30m"), (7200, "t+2h")]
 
-# candle history kept per timeframe. GT returns up to 150; trimming keeps the
-# file from being mostly redundant tail while preserving the run-up into entry.
-CANDLE_KEEP = {"15s": 120, "1m": 120, "5m": 96}
+# candle history kept per timeframe. Trimming keeps the file from being mostly
+# redundant tail while preserving the run-up into entry. 30s is the chart he
+# actually trades (said 2026-12-06), so it keeps the longest reach: 240 bars =
+# 2h, which at the t+2h follow-up spans the entry AND everything after it.
+CANDLE_KEEP = {"15s": 120, "30s": 240, "1m": 180, "5m": 96}
+
+# Jupiter's chart API, tried FIRST since 2026-12-07. GeckoTerminal (the
+# injected candles_fn) was 429ing this PC: over 145 fills only 26% had 1m
+# candles and only 13 had the 10 minutes before entry. datapi answered every
+# one of 265 trades in a backfill (_candles_backfill.py) and keeps 30s candles
+# for 40+ days. GT stays as the fallback for any timeframe Jupiter misses.
+JUP_CHARTS = "https://datapi.jup.ag/v2/charts/{mint}"
+JUP_TF = {"15s": "15_SECOND", "30s": "30_SECOND", "1m": "1_MINUTE",
+          "5m": "5_MINUTE"}
+
+
+def jup_candles(mint, tf, end_ts=None):
+    """[[t, o, h, l, c, v], ...] from Jupiter's chart API, oldest first.
+    Raises on HTTP trouble so the caller can fall back."""
+    r = _HTTP.get(JUP_CHARTS.format(mint=mint),
+                  params={"interval": JUP_TF[tf],
+                          "to": int((end_ts or time.time()) * 1000),
+                          "candles": CANDLE_KEEP.get(tf, 120), "type": "price"},
+                  headers={"Accept": "application/json"}, timeout=8)
+    if r.status_code != 200:
+        raise RuntimeError("jup charts HTTP %d" % r.status_code)
+    return [[k["time"], k["open"], k["high"], k["low"], k["close"],
+             k.get("volume")] for k in ((r.json() or {}).get("candles") or [])]
 
 _HTTP = requests.Session()
 _HTTP.headers.update({"User-Agent": "solseller-ctx/1"})
@@ -167,11 +192,11 @@ class Recorder:
 
     # ---- public API ----
     def record_fill(self, *, sig, mint, side, ts, sol, token_raw, symbol=None,
-                    fee_mode=None, status="confirmed"):
+                    fee_mode=None, status="confirmed", setup=None, source=None):
         job = {"kind": "fill", "phase": "fill", "sig": sig, "mint": mint,
                "side": side, "trade_ts": ts, "sol": sol,
                "token_raw": token_raw, "symbol": symbol, "fee_mode": fee_mode,
-               "status": status}
+               "status": status, "setup": setup, "source": source}
         self._enqueue(job)
         # queue the follow-ups now so a fill is never recorded without them
         for delay, phase in FOLLOWUPS:
@@ -248,19 +273,28 @@ class Recorder:
                 self.q.task_done()
 
     def _candles(self, mint):
-        """Multi-timeframe price action. 15s is the one that cannot be
-        recovered later, so it is fetched first and never skipped."""
-        out = {}
-        if not self.candles_fn:
-            return out
-        for tf in ("15s", "1m", "5m"):
+        """Multi-timeframe price action, Jupiter first, GeckoTerminal for any
+        timeframe Jupiter did not return. Records which source each came from
+        (candle_src), since the two are built differently."""
+        out, src = {}, {}
+        for tf in ("30s", "15s", "1m", "5m"):
+            try:
+                c = jup_candles(mint, tf)
+                if c:
+                    out[tf], src[tf] = c[-CANDLE_KEEP.get(tf, 120):], "jup"
+                    continue
+            except Exception:
+                pass
+            if not self.candles_fn or tf not in ("15s", "1m", "5m"):
+                continue                   # GT has no 30s
             try:
                 p = self.candles_fn(mint, tf) or {}
                 c = p.get("candles") or []
                 if c:
-                    out[tf] = c[-CANDLE_KEEP.get(tf, 120):]
+                    out[tf], src[tf] = c[-CANDLE_KEEP.get(tf, 120):], "gt"
             except Exception:
                 pass                       # one timeframe failing is not fatal
+        self._last_candle_src = src
         return out
 
     def _capture(self, job):
@@ -295,7 +329,13 @@ class Recorder:
                 # even if FOLLOWUPS is retuned later
                 "age_s": round(time.time() - (job.get("trade_ts") or time.time()), 1),
             })
+        if job.get("kind") in ("fill", "followup"):
+            # his own label at click time and where the trade came from; the
+            # only fields here that no API can recover later
+            rec["setup"] = job.get("setup")
+            rec["source"] = job.get("source")
         rec["candles"] = self._candles(mint)
+        rec["candle_src"] = getattr(self, "_last_candle_src", None)
         rec["capture_ms"] = int((time.time() - t0) * 1000)
         _append(CTX_PATH if job.get("kind") != "considered" else CONSIDERED_PATH,
                 rec)

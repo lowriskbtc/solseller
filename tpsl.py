@@ -91,6 +91,14 @@ DEFAULTS = {
     "quote_trigger": True,   # promote near-threshold mints to live quote pricing
     "quote_band_frac": 0.7,  # "near" = this fraction of the way to the threshold
     "retry_after_fail_s": 6.0,  # re-arm this soon after a sell fails to land
+    # -- on-chain trigger + sell prewarm (2026-10-12, see chainpx.py) --
+    "chain_trigger": True,      # price pump.fun curves off the chain, not Jupiter
+    "prewarm_band_frac": 0.85,  # this close to a threshold: keep a sell quote warm
+    "prewarm_every_s": 2.0,     # ...refreshed this often per mint
+    "quote_reuse_s": 1.0,       # a warm quote this fresh is sent as-is on a fire...
+    "quote_reuse_chain_s": 6.0, # ...or this fresh, when the live curve vouches for its floor
+    "recal_every_s": 120.0,     # re-check the curve->Jupiter fee ratio this often
+    "jup_quote_rpm": 20,        # cap on calibration+prewarm quotes (budget is 60/min)
 }
 
 # state values a position can hold, per side
@@ -478,6 +486,21 @@ class Executor:
         self._qx = {}             # mint -> (sol_out, origin_ts, size) from a quote
         self._hot = set()         # mints close enough to a threshold to quote
         self._q_inflight = set()  # mints with a quote request outstanding
+        # -- on-chain trigger / prewarm (see chainpx.py and refresh_quotes) --
+        self._cal = {}            # mint -> (jupiter/curve proceeds ratio, ts)
+        self._qfull = {}          # mint -> (quoteResponse, ts, amount) for reuse
+        self._q_due = {}          # mint -> earliest next quote
+        self._prewarm = set()     # mints inside prewarm_band_frac of a threshold
+        self._jq_times = []       # dispatch times of capped quotes, last 60s
+        # Set by a fresh on-chain observation or a landed quote, so a decision
+        # runs on the new number now instead of at the next 1s tick.
+        self._wake = threading.Event()
+        hook = getattr(deps, "chain_on_update", None)
+        if hook is not None:
+            try:
+                hook(lambda _m: self._wake.set())
+            except Exception:
+                pass
         self._sol_px = None
         self._sol_px_ts = 0.0
         self._in_flight = set()
@@ -527,6 +550,7 @@ class Executor:
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
 
     def event(self, msg, kind="info"):
         with self._lock:
@@ -587,7 +611,8 @@ class Executor:
                 "cooldown_s": _num(self.cfg.get("cooldown_s"),
                                    DEFAULTS["cooldown_s"]),
                 "slippage_bps": self.cfg.get("slippage_bps"),
-                "fee_mode": self.cfg.get("fee_mode")}
+                "fee_mode": self.cfg.get("fee_mode"),
+                "chain_trigger": bool(self.cfg.get("chain_trigger"))}
 
     # ---- data refresh ----
     def refresh_holdings(self, reason="timer"):
@@ -618,11 +643,19 @@ class Executor:
             # ...and stop paying to quote it, and drop its last quote so a
             # re-buy can never be priced off the previous position's number.
             self._hot &= held
-            for m in list(self._qx):
-                if m not in held:
-                    del self._qx[m]
+            self._prewarm &= held
+            for d_ in (self._qx, self._qfull, self._cal, self._q_due):
+                for m in list(d_):
+                    if m not in held:
+                        del d_[m]
             for m in held:
                 self._pos.setdefault(m, PosState(m))
+        watch = getattr(self.d, "chain_watch", None)
+        if watch is not None:
+            try:
+                watch(sorted(held) if self.cfg.get("chain_trigger") else [])
+            except Exception as e:
+                self._last_err = "chain watch: %s" % e
         self._hold_due = self.d.now() + self.hold_every_s
         return True
 
@@ -688,8 +721,6 @@ class Executor:
         cheap screen already puts within quote_band_frac of a threshold get one.
         A cold book costs nothing extra; a hot one costs ~1 rps per position.
         """
-        if not self.cfg.get("quote_trigger"):
-            return
         # DISARMED means it cannot fire, so a live quote buys nothing and costs
         # ~1 rps per hot mint. A position sitting far past its threshold (e.g.
         # -51% against a -10% SL) is permanently "hot", so this quoted forever
@@ -700,32 +731,74 @@ class Executor:
         if not self.cfg.get("armed"):
             return
         quote = getattr(self.d, "quote_sol", None)
-        if quote is None:            # deps predates the quote path
+        qfull = getattr(self.d, "quote_full", None)
+        if quote is None and qfull is None:   # deps predates the quote path
             return
+        now = self.d.now()
+        jobs = []                             # (mint, amount, join)
         with self._lock:
             # ONE OUTSTANDING QUOTE PER MINT. Without this, a request slower
             # than the tick interval means the next tick starts another for the
             # same mint -- at 1s ticks against a multi-second timeout that
             # compounds into a burst of duplicate requests per position, which
             # is precisely the 429 storm the gating exists to prevent.
-            hot = [(r["mint"], _qty(r)) for r in self._rows
-                   if r["mint"] in self._hot and r["mint"] not in self._q_inflight]
-            for m, _a in hot:
+            for r in self._rows:
+                m = r["mint"]
+                if m in self._q_inflight or m in self._in_flight:
+                    continue
+                amt = _qty(r)
+                if qfull is not None and self._chain_live(m, amt):
+                    # ON-CHAIN PRICED: the trigger costs Jupiter nothing. Quote
+                    # only to (a) calibrate the curve->routed fee ratio, which
+                    # also proves the route is one hop through this curve, and
+                    # (b) keep a sell quote warm inside the prewarm band so a
+                    # fire can skip its own quote. Capped and spaced: these
+                    # share the one 60/min bucket the sell itself needs.
+                    if r.get("basis") != "ok" or limits_for(self.cfg, m)["off"]:
+                        continue
+                    cal = self._cal.get(m)
+                    recal = _num(self.cfg.get("recal_every_s"),
+                                 DEFAULTS["recal_every_s"])
+                    need_cal = cal is None or now - cal[1] >= recal
+                    if not (need_cal or m in self._prewarm):
+                        continue
+                    # Calibration gates the whole chain path for a position, so
+                    # a prewarm may not spend the last two slots of the minute.
+                    if (now < self._q_due.get(m, 0.0)
+                            or not self._jq_take(now, reserve=0 if need_cal else 2)):
+                        continue
+                    self._q_due[m] = now + (_num(self.cfg.get("prewarm_every_s"),
+                                                 DEFAULTS["prewarm_every_s"]) or 2.0)
+                    jobs.append((m, amt, False))
+                elif self.cfg.get("quote_trigger") and m in self._hot:
+                    jobs.append((m, amt, True))
+                else:
+                    continue
                 self._q_inflight.add(m)
-        if not hot:
+        if not jobs:
             return
+        slip = self.cfg.get("slippage_bps")
 
-        def one(mint, amount):
+        def one(mint, amount, _join):
             try:
-                v = _num(quote(mint, amount), None)
+                if qfull is not None:
+                    res = qfull(mint, amount, slip) or {}
+                    v = _num(res.get("sol"), None)
+                else:
+                    res, v = {}, _num(quote(mint, amount), None)
                 if v and v > 0:
                     # Stamped at completion: a quote is computed when it is
                     # served, so this IS its origin time, unlike a cached price.
                     # The size is stored with it because a quote is only valid
                     # for the amount it was asked about -- after a partial sell,
                     # proceeds for the old size would read as a fake profit.
+                    t = self.d.now()
                     with self._lock:
-                        self._qx[mint] = (v, self.d.now(), amount)
+                        self._qx[mint] = (v, t, amount)
+                        if res.get("quote") is not None:
+                            self._qfull[mint] = (res["quote"], t, amount)
+                        if res.get("ratio"):
+                            self._cal[mint] = (float(res["ratio"]), t)
             except Exception as e:
                 self._last_err = "quote %s: %s" % (mint[:6], e)
             finally:
@@ -738,7 +811,7 @@ class Executor:
         # about to fire, reintroducing the block that moving _fire off-thread
         # just removed.
         ts = [threading.Thread(target=one, args=h, daemon=True,
-                               name="tpsl-q-" + h[0][:6]) for h in hot]
+                               name="tpsl-q-" + h[0][:6]) for h in jobs]
         for t_ in ts:
             t_.start()
         # ONE shared deadline, not one per thread: joining each in turn for the
@@ -746,21 +819,121 @@ class Executor:
         # quote that misses the window is simply abandoned -- its mint keeps the
         # previous stamp and ages out through the normal staleness gate. Real
         # time, not the injected clock, because this is an actual thread join.
+        # Calibration/prewarm quotes are never joined: the trigger does not
+        # wait on them, so neither may the loop.
         deadline = _time.monotonic() + max(0.5, self.tick_every_s)
-        for t_ in ts:
-            t_.join(timeout=max(0.0, deadline - _time.monotonic()))
+        for t_, h in zip(ts, jobs):
+            if h[2]:
+                t_.join(timeout=max(0.0, deadline - _time.monotonic()))
+
+    def _jq_take(self, now, reserve=0):
+        """One slot from the calibration/prewarm budget, or False. Caller
+        holds self._lock."""
+        cap = int(_num(self.cfg.get("jup_quote_rpm"), DEFAULTS["jup_quote_rpm"]) or 0)
+        self._jq_times = [t for t in self._jq_times if now - t < 60.0]
+        if len(self._jq_times) >= cap - reserve:
+            return False
+        self._jq_times.append(now)
+        return True
+
+    # ---- on-chain trigger ----
+    def _chain_live(self, mint, amount):
+        """Is this mint on a live, fresh, SOL-routable curve feed right now?"""
+        if not self.cfg.get("chain_trigger"):
+            return False
+        g = getattr(self.d, "chain_gross", None)
+        if g is None:
+            return False
+        try:
+            return g(mint, amount) is not None
+        except Exception:
+            return False
+
+    def _chain_sol(self, row):
+        """(sol_proceeds, observed_ts) off the curve, or None. Needs a
+        calibration: the ratio is what turns curve math into what Jupiter will
+        actually pay, and having one at all is the proof the route is a single
+        hop through this curve (a non-SOL-paired curve never gets one)."""
+        m = row["mint"]
+        cal = self._cal.get(m)
+        if not cal or not self._chain_live(m, _qty(row)):
+            return None
+        recal = _num(self.cfg.get("recal_every_s"), DEFAULTS["recal_every_s"])
+        # A calibration a few cycles old is still a fee ratio; much older and
+        # the curve may have graduated or the fee tier moved under it.
+        if self.d.now() - cal[1] > max(600.0, 5 * recal):
+            return None
+        try:
+            r = self.d.chain_gross(m, _qty(row))
+        except Exception:
+            return None
+        if not r:
+            return None
+        gross_lamports, ts = r[0], r[1]
+        return gross_lamports * cal[0] / 1e9, ts
+
+    def _reusable_quote(self, row, pct, kind="tp"):
+        """The warm quote to send as-is on this fire, or None.
+
+        Saves the fire one Jupiter round trip AND one call out of the bucket.
+        Refused when it would likely revert: a quote's otherAmountThreshold is
+        the least it accepts, and when the curve says current proceeds are not
+        comfortably above it, a fresh quote is worth the extra round trip."""
+        if not getattr(self.d, "sell_accepts_quote", False) or pct < 100:
+            return None
+        m = row["mint"]
+        qf = self._qfull.get(m)
+        if not qf:
+            return None
+        q, qts, qamt = qf
+        age = self.d.now() - qts
+        if qamt != _qty(row):
+            return None
+        try:
+            floor = int(q.get("otherAmountThreshold") or 0) / 1e9
+        except (TypeError, ValueError, AttributeError):
+            return None
+        c = self._chain_sol(row)
+        if c is not None:
+            # A TP sells into a rising price, so a thin margin over the floor
+            # is enough. A stop-loss sells into a falling one and has 1-2s of
+            # landing time to fall further: demand half the slippage as
+            # headroom, or pay one round trip for a fresh quote. A revert costs
+            # the retry window (~6s), far more than the 0.3s reuse saves.
+            try:
+                slip = int(q.get("slippageBps") or 0) / 1e4
+            except (TypeError, ValueError):
+                slip = 0.0
+            need = 1.03 if kind == "tp" else max(1.03, 1 + slip / 2)
+            # Age matters little here: the route is one fixed hop through the
+            # curve, and what decides whether the swap lands is its minimum-out
+            # against the CURRENT reserves, which is exactly what was just
+            # checked. The cap only bounds how old a route we will trust.
+            lim = _num(self.cfg.get("quote_reuse_chain_s"),
+                       DEFAULTS["quote_reuse_chain_s"]) or 0
+            return q if age <= lim and c[0] >= floor * need else None
+        # No independent current price: only trust a very young quote.
+        lim = _num(self.cfg.get("quote_reuse_s"), DEFAULTS["quote_reuse_s"]) or 0
+        return q if age <= lim else None
 
     def _mark_hot(self, row, pnl):
         """Should this mint be paying for live quotes? Hysteresis-free on
         purpose: the band is wide enough (default 70% of the way to the
         threshold) that flapping across it costs one quote, not a wrong trade."""
         m = row["mint"]
-        if not self.cfg.get("quote_trigger") or pnl is None:
-            self._hot.discard(m)
-            return
         lim = limits_for(self.cfg, m)
-        if lim["off"] or row.get("basis") != "ok":
+        if pnl is None or lim["off"] or row.get("basis") != "ok":
             self._hot.discard(m)      # cannot auto-sell it, do not pay to watch it
+            self._prewarm.discard(m)
+            return
+        pf = _num(self.cfg.get("prewarm_band_frac"),
+                  DEFAULTS["prewarm_band_frac"]) or 0.85
+        if pnl >= lim["tp"] * pf or pnl <= -lim["sl"] * pf:
+            self._prewarm.add(m)
+        else:
+            self._prewarm.discard(m)
+        if not self.cfg.get("quote_trigger"):
+            self._hot.discard(m)
             return
         frac = _num(self.cfg.get("quote_band_frac"),
                     DEFAULTS["quote_band_frac"]) or 0.7
@@ -791,6 +964,14 @@ class Executor:
 
         hit = self._px.get(row["mint"])
         q = self._qx.get(row["mint"])
+        # ON-CHAIN CURVE FIRST, when calibrated and fresh: observed per slot,
+        # it is the newest number there is and it costs no Jupiter budget. A
+        # quote only wins when it is genuinely newer than the last observation.
+        c = self._chain_sol(row)
+        if c is not None:
+            sol, cts = c
+            if not (q and amt and q[2] == _qty(row) and q[1] > cts):
+                return round((sol / cost - 1) * 100, 2), now - cts, cts, "chain"
         # PREFER THE QUOTE ONLY WHILE IT IS ACTUALLY THE FRESHER NUMBER.
         #
         # The first cut of this preferred the quote whenever the size matched,
@@ -905,16 +1086,22 @@ class Executor:
                       cost_sol=row.get("cost_sol"), amount=row.get("amount"),
                       basis=row.get("basis"), cfg=self._cfg_snapshot(mint))
 
+        # Decided here, synchronously, off the same numbers that fired.
+        warm = self._reusable_quote(row, pct, kind)
+
         def _send():
             t0 = self.d.now()
             try:
+                kw = {"quote": warm} if warm is not None else {}
                 res = self.d.sell(mint, pct, self.cfg.get("slippage_bps"),
-                                  self.cfg.get("fee_mode") or "mev")
+                                  self.cfg.get("fee_mode") or "mev", **kw)
                 st.fired_sig = (res or {}).get("signature")
                 self.event("%s %s sent %s" % (kind.upper(), sym,
                                               (st.fired_sig or "?")[:16]), kind)
                 self._journal("sent", jid=jid, mint=mint, kind=kind,
-                              sig=st.fired_sig, send_s=self.d.now() - t0)
+                              sig=st.fired_sig, send_s=self.d.now() - t0,
+                              quote_reused=bool((res or {}).get("quote_reused")),
+                              elapsed_s=(res or {}).get("elapsed_s"))
             except Exception as e:
                 # A failed send must NOT leave the side latched as fired -- the
                 # position is still exposed and the next tick has to try again.
@@ -942,7 +1129,12 @@ class Executor:
         else:
             _send()
 
-    def sell_settled(self, mint, status, err=None):
+    def sell_settled(self, mint, status, err=None, sig=None):
+        # sig: the caller's signature for this sell, when it has one. Normally
+        # _fire stores it on the state (st.fired_sig) as soon as the send
+        # returns, long before the confirm lands. The two-step sell settles
+        # INSIDE that send call, before _fire has the signature, so without
+        # this the 'settled' journal line went out with sig=None.
         """A sell this executor sent has resolved on chain. THE MISSING HALF.
 
         execute_swap(wait=False) returns at "submitted", so _fire only ever saw
@@ -967,7 +1159,7 @@ class Executor:
         jid = getattr(st, "fired_jid", None) if st is not None else None
         self._journal("settled", jid=jid, mint=mint, symbol=sym,
                       status=status, err=(str(err) if err else None),
-                      sig=(st.fired_sig if st is not None else None),
+                      sig=(sig or (st.fired_sig if st is not None else None)),
                       latency_s=((self.d.now() - st.fired_ts)
                                  if st is not None and st.fired_ts else None))
         if status == "confirmed":
@@ -1065,7 +1257,25 @@ class Executor:
             if delay <= 0:                 # fell behind; resync, do not spiral
                 nxt = self.d.now()
                 delay = 0.05
-            self._stop.wait(delay)
+            # Between scheduled ticks, a fresh on-chain observation runs a
+            # DECISION immediately (tick only: no quotes, no fetches -- those
+            # stay on the schedule above, or a busy curve would turn every
+            # slot into a Jupiter request). Floored at 50ms so a burst of
+            # updates is batched rather than spun on.
+            end = _time.monotonic() + delay
+            while not self._stop.is_set():
+                left = end - _time.monotonic()
+                if left <= 0:
+                    break
+                if self._wake.wait(left):
+                    self._wake.clear()
+                    if self._stop.is_set():
+                        break
+                    try:
+                        self.tick()
+                    except Exception as e:
+                        self._last_err = "loop: %s" % e
+                    self._stop.wait(0.05)
 
     # ---- for the UI ----
     def status(self):

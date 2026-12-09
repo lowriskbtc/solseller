@@ -78,6 +78,12 @@
   .bb:hover:not(:disabled){background:#123424}
   .bb:disabled{opacity:.35;cursor:default}
   #cbuy{flex:1;width:auto}
+  #setupRow{display:flex;align-items:center;gap:4px;margin-top:6px}
+  #setupRow .fm{flex:1}
+  .bbEdit{flex:1;width:auto;min-width:0;text-align:center;border-color:#1f5a3f;color:#3ee89a}
+  #bbPen{flex:0 0 22px;padding:0;background:#070506;color:#7a6a63;border:1px solid #2a0f11;
+         cursor:pointer;font-size:11px}
+  #bbPen:hover{color:#e9ddd8;border-color:#4a1418}
   .row{padding:7px 10px;border-bottom:1px solid #1a0e0f}
   .r1{display:flex;align-items:center;gap:6px}
   .sym{color:#e9ddd8;font-size:12px;font-weight:700}
@@ -173,11 +179,334 @@
   <input id="ca" placeholder="paste CA to quick-buy" spellcheck="false" autocomplete="off">
   <div id="caInfo"></div>
   <div class="buys" id="buys"></div>
+  <!-- His setup label, recorded with the buy (trades.jsonl "setup" and every
+       trade_context snapshot). Clears after each buy that is sent, so a label
+       is never silently carried onto the next trade: forgetting to click it
+       leaves the trade unlabeled, never mislabeled. -->
+  <div id="setupRow"><span class="lbl">SETUP</span>
+    <button class="fm" data-setup="pullback">PULLBACK</button>
+    <button class="fm" data-setup="breakout">BREAKOUT</button>
+  </div>
 </div>
 
 <div id="tot">&#8212;</div>
 <div id="body"><div class="note">scanning wallet&#8230;</div></div>
 <div id="hidbar"></div>
+<!-- DNA:BEGIN  token genome panel (2026-12-08)
+     A live read of the selected coin, drawn as a double helix: every trade is a
+     base pair entering from the right. Buys bead on the green strand, sells on
+     the red one, bead size = trade size, violet = MEV. Many sells in the same
+     second from different wallets flash the helix red: that is what the DzGz
+     dump looked like (47 sells from one fee payer in one second).
+     Data: Jupiter's public datapi (keyless, CORS-open), fetched by this window
+     directly. It never touches the trader, its Helius keys or its Jupiter key.
+     Flags are flags, not verdicts. -->
+<style>
+  #dna{border-bottom:1px solid #2a0f11;background:linear-gradient(180deg,#0b0709 0%,#090708 100%)}
+  #dnaHd{display:flex;align-items:center;gap:6px;padding:5px 10px;cursor:pointer;user-select:none}
+  #dnaHd .t{font-family:'Share Tech Mono',monospace;font-size:10px;letter-spacing:2px;color:#ff8a5c}
+  #dnaHd .s{color:#e9ddd8;font-weight:700;font-size:11px;max-width:90px;overflow:hidden;
+            text-overflow:ellipsis;white-space:nowrap}
+  #dnaHd .mini{flex:1;display:flex;gap:7px;justify-content:flex-end;font-size:10px;color:#7a6a63;
+               white-space:nowrap;overflow:hidden}
+  #dnaHd .tg{color:#5a4a45;font-size:10px;width:10px;text-align:center}
+  #dnaRisk{font-family:'Share Tech Mono',monospace;font-size:10px;padding:1px 6px;border:1px solid #2a0f11;
+           border-radius:9px;color:#7a6a63;white-space:nowrap}
+  #dnaRisk.lo{color:#3ee89a;border-color:#1f5a3f}
+  #dnaRisk.md{color:#ffb020;border-color:#5a4210}
+  #dnaRisk.hi{color:#ff5a5f;border-color:#5a1518;animation:dnapulse 1.2s ease-in-out infinite}
+  @keyframes dnapulse{0%,100%{box-shadow:0 0 0 0 rgba(255,90,95,.45)}50%{box-shadow:0 0 0 3px rgba(255,90,95,0)}}
+  #dnaBody{padding:0 10px 7px}
+  #dna.min #dnaBody{display:none}
+  #dnaCv{display:block;width:100%;height:112px;border:1px solid #1d0c0e;background:#060405}
+  #dnaTiles{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-top:5px}
+  .dt{border:1px solid #1d0c0e;background:#0a0708;padding:3px 5px 4px;min-width:0}
+  .dt .k{font-family:'Share Tech Mono',monospace;font-size:8.5px;letter-spacing:1px;color:#6a5a55}
+  .dt .v{font-size:11.5px;font-weight:700;color:#e9ddd8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dt .v.g{color:#3ee89a}.dt .v.r{color:#ff5a5f}.dt .v.a{color:#ffb020}
+  .dt .dbar{height:2px;background:#1d0c0e;margin-top:3px;position:relative;overflow:hidden}
+  .dt .dbar i{position:absolute;left:0;top:0;bottom:0;background:#3ee89a;transition:width .6s}
+  #dnaDev{font-size:9.5px;color:#7a6a63;margin-top:5px;line-height:1.45}
+  #dnaDev b{color:#c9bbb5;font-weight:400}
+  #dnaFlags{display:flex;flex-wrap:wrap;gap:3px;margin-top:4px}
+  .df{font-family:'Share Tech Mono',monospace;font-size:9px;letter-spacing:.5px;padding:1px 5px;border:1px solid}
+  .df.r{color:#ff5a5f;border-color:#5a1518;background:#1a0809}
+  .df.a{color:#ffb020;border-color:#5a4210;background:#160f04}
+  .df.g{color:#3ee89a;border-color:#1f5a3f;background:#06140d}
+  html.paper #dna{background:#04090c;border-bottom-color:#0d3340}
+</style>
+<div id="dna">
+  <div id="dnaHd" title="click to minimize / expand">
+    <span class="tg" id="dnaTg">&#9662;</span><span class="t">GENOME</span><span class="s" id="dnaSym">&#8212;</span>
+    <span class="mini" id="dnaMini"></span><span id="dnaRisk">&#8212;</span>
+  </div>
+  <div id="dnaBody">
+    <canvas id="dnaCv"></canvas>
+    <div id="dnaTiles"></div>
+    <div id="dnaDev"></div>
+    <div id="dnaFlags"></div>
+  </div>
+</div>
+<script>
+(function(){
+  var API='https://datapi.jup.ag';
+  var el=function(i){return document.getElementById(i)};
+  var st={mint:null,sym:null,auto:false,asset:null,holders:null,trades:[],seen:{},mine:{},
+          sync:[],lastTx:0,err:null,linked:null,devFunded:null};
+  var MIN=false; try{MIN=localStorage.getItem('dnaMin')==='1';}catch(e){}
+  var tA=null,tT=null,tH=null,raf=null;
+
+  function fmtUsd(v){ if(v==null||isNaN(v)) return '—'; var a=Math.abs(v);
+    return (v<0?'-':'')+'$'+(a>=1e6?(a/1e6).toFixed(2)+'M':a>=1e3?(a/1e3).toFixed(a>=1e4?0:1)+'k':a.toFixed(0)); }
+  function pct(v,d){ return v==null||isNaN(v)?'—':v.toFixed(d==null?0:d)+'%'; }
+  function age(iso){ if(!iso) return '—'; var s=(Date.now()-Date.parse(iso))/1000;
+    return s<90?Math.round(s)+'s':s<5400?Math.round(s/60)+'m':s<172800?(s/3600).toFixed(1)+'h':Math.round(s/86400)+'d'; }
+  function ratio(b,s){ return (b+s)>0?100*b/(b+s):null; }
+  async function get(p){ var r=await fetch(API+p); if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); }
+
+  /* ---------- fetchers ---------- */
+  async function pullAsset(){
+    if(!st.mint) return;
+    var m=st.mint;
+    try{ var j=await get('/v1/assets/search?query='+m);
+      var a=(j||[]).filter(function(x){return x.id===m})[0]||null;
+      if(m!==st.mint) return; st.asset=a; st.err=a?null:'not indexed yet'; }
+    catch(e){ st.err='datapi '+e.message; }
+    paint();
+  }
+  async function pullTrades(){
+    if(!st.mint||MIN) return;
+    var m=st.mint;
+    try{ var j=await get('/v1/txs/'+m);
+      if(m!==st.mint) return;
+      var fresh=(j.txs||[]).filter(function(t){return !st.seen[t.txHash]});
+      fresh.sort(function(a,b){return Date.parse(a.timestamp)-Date.parse(b.timestamp)});
+      var now=performance.now(), first=!st.lastTx;
+      fresh.forEach(function(t,i){
+        st.seen[t.txHash]=1;
+        var usd=+t.usdVolume||0;
+        st.trades.push({buy:t.type==='buy',usd:usd,mev:!!t.isMev,mine:!!st.mine[t.txHash],
+          who:t.traderAddress,ts:Date.parse(t.timestamp),
+          // spread a batch over the poll gap so it flows in, not lands in a clump.
+          // On first load, back-date so the helix starts full instead of empty.
+          born:first?now-(fresh.length-i)*600:now+i*(2400/Math.max(fresh.length,1))});
+      });
+      st.lastTx=Date.now();
+      detectSync(fresh);
+      if(st.trades.length>220) st.trades=st.trades.slice(-220);
+    }catch(e){}
+  }
+  async function pullHolders(){
+    if(!st.mint||MIN) return;
+    var m=st.mint;
+    try{ var j=await get('/v1/holders/'+m); if(m!==st.mint) return;
+      st.holders=j.holders||[]; linkStats(); paint(); }catch(e){}
+  }
+  /* Holders funded by the same wallet are probably one person. Pools and the
+     bonding curve are left out: they hold supply without owning it. */
+  function linkStats(){
+    var hs=(st.holders||[]).filter(function(h){
+      var tags=(h.tags||[]).map(function(t){return (t.id||'')+' '+(t.name||'')}).join(' ');
+      return !/curve|pool|amm|liquidity/i.test(tags);
+    });
+    var sup=(st.asset&&st.asset.circSupply)||1e9, groups={}, dev=st.asset&&st.asset.dev, devPct=0;
+    hs.forEach(function(h){
+      var f=h.addressInfo&&h.addressInfo.fundingAddress; var p=100*(+h.amount||0)/sup;
+      if(dev&&(f===dev||h.address===dev)) devPct+=p;
+      if(!f) return; (groups[f]=groups[f]||{n:0,p:0}); groups[f].n++; groups[f].p+=p;
+    });
+    var linked=0, wallets=0;
+    Object.keys(groups).forEach(function(k){ if(groups[k].n>=2){ linked+=groups[k].p; wallets+=groups[k].n; } });
+    st.linked={pct:linked,wallets:wallets}; st.devFunded=devPct;
+  }
+  /* Same-second bursts: 5+ sells (or buys) from 4+ wallets inside one second. */
+  function detectSync(fresh){
+    var by={};
+    fresh.forEach(function(t){ var k=t.type+'@'+t.timestamp; (by[k]=by[k]||{n:0,w:{},usd:0,buy:t.type==='buy',ts:Date.parse(t.timestamp)});
+      by[k].n++; by[k].w[t.traderAddress]=1; by[k].usd+=(+t.usdVolume||0); });
+    Object.keys(by).forEach(function(k){ var g=by[k];
+      if(g.n>=5 && Object.keys(g.w).length>=4){
+        st.sync.push({buy:g.buy,n:g.n,usd:g.usd,ts:g.ts,at:performance.now()});
+      }});
+    if(st.sync.length>12) st.sync=st.sync.slice(-12);
+  }
+
+  /* ---------- flags + risk ---------- */
+  function flags(){
+    var a=st.asset, f=[]; if(!a) return {list:f,score:null};
+    var au=a.audit||{}, s5=a.stats5m||{}, score=0;
+    var vol=(s5.buyVolume||0)+(s5.sellVolume||0), org=(s5.buyOrganicVolume||0)+(s5.sellOrganicVolume||0);
+    var orgPct=vol>0?100*org/vol:null;
+    if(orgPct!=null && vol>500){
+      if(orgPct<10){f.push(['r','WASH VOLUME '+pct(orgPct,1)+' organic']);score+=30;}
+      else if(orgPct<30){f.push(['a','LOW ORGANIC '+pct(orgPct)]);score+=12;}
+    }
+    var bATH=au.bundlerStats&&au.bundlerStats.holdingPctATH;
+    if(bATH!=null){ if(bATH>=20){f.push(['r','BUNDLED '+pct(bATH)+' at peak']);score+=22;}
+                    else if(bATH>=10){f.push(['a','BUNDLED '+pct(bATH)+' at peak']);score+=10;} }
+    if(st.linked){ var L=st.linked.pct;
+      if(L>=15){f.push(['r','LINKED WALLETS '+pct(L)+' ('+st.linked.wallets+')']);score+=22;}
+      else if(L>=7){f.push(['a','LINKED WALLETS '+pct(L)+' ('+st.linked.wallets+')']);score+=10;} }
+    if(st.devFunded!=null && st.devFunded>=5){f.push(['r','DEV-FUNDED HOLDERS '+pct(st.devFunded)]);score+=15;}
+    if(au.topHoldersPercentage!=null){ var T=au.topHoldersPercentage;
+      if(T>=35){f.push(['r','TOP10 '+pct(T)]);score+=15;} else if(T>=22){f.push(['a','TOP10 '+pct(T)]);score+=6;} }
+    if(au.devMints>=50){f.push(['a','SERIAL DEV '+Number(au.devMints).toLocaleString()+' launches']);score+=8;}
+    if(au.botHoldersPercentage>=10){f.push(['a','BOTS HOLD '+pct(au.botHoldersPercentage)]);score+=6;}
+    if(au.mintAuthorityDisabled===false){f.push(['r','MINT AUTH ON']);score+=25;}
+    if(au.freezeAuthorityDisabled===false){f.push(['r','FREEZE AUTH ON']);score+=25;}
+    var now=Date.now(), recent=st.sync.filter(function(x){return now-x.ts<180000});
+    recent.forEach(function(x){ f.push([x.buy?'a':'r','SYNC '+(x.buy?'BUY':'SELL')+' '+x.n+'x '+fmtUsd(x.usd)+' '+
+      new Date(x.ts).toLocaleTimeString([], {hour12:false})]); score+=x.buy?6:20; });
+    if(!f.length) f.push(['g','NO FLAGS']);
+    return {list:f,score:Math.min(100,score)};
+  }
+
+  /* ---------- DOM paint ---------- */
+  function tile(k,v,cls,bar,tip){
+    return '<div class="dt" title="'+(tip||'')+'"><div class="k">'+k+'</div><div class="v '+(cls||'')+'">'+v+'</div>'+
+      (bar!=null?'<div class="dbar"><i style="width:'+Math.max(0,Math.min(100,bar))+'%"></i></div>':'')+'</div>';
+  }
+  function paint(){
+    el('dna').classList.toggle('min',MIN);
+    el('dnaTg').innerHTML=MIN?'&#9656;':'&#9662;';
+    el('dnaSym').textContent=st.mint?(st.sym||(st.asset&&st.asset.symbol)||st.mint.slice(0,4))+(st.auto?' ·held':''):'—';
+    var a=st.asset, R=el('dnaRisk');
+    if(!st.mint){ el('dnaMini').textContent='paste a CA or hold a coin'; R.textContent='—'; R.className='';
+      el('dnaTiles').innerHTML=''; el('dnaDev').textContent=''; el('dnaFlags').innerHTML=''; return; }
+    if(!a){ el('dnaMini').textContent=st.err||'reading…'; R.textContent='—'; R.className=''; return; }
+    var s1=a.stats1m||{}, s5=a.stats5m||{}, au=a.audit||{};
+    var b1=ratio(s1.numBuys||0,s1.numSells||0), b5=ratio(s5.numBuys||0,s5.numSells||0);
+    var flow1=(s1.buyVolume||0)-(s1.sellVolume||0);
+    var vol5=(s5.buyVolume||0)+(s5.sellVolume||0), org5=(s5.buyOrganicVolume||0)+(s5.sellOrganicVolume||0);
+    var orgPct=vol5>0?100*org5/vol5:null;
+    var F=flags();
+    R.textContent=F.score==null?'—':'RISK '+F.score; R.className=F.score>=45?'hi':F.score>=20?'md':'lo';
+    el('dnaMini').innerHTML='<span class="'+(b1!=null&&b1>=50?'up':'dn')+'">B '+pct(b1)+'</span>'+
+      '<span>'+fmtUsd(a.mcap)+'</span><span>'+age(a.createdAt||(a.firstPool&&a.firstPool.createdAt))+'</span>';
+    var tpm=(s5.numBuys||0)+(s5.numSells||0);
+    var curve=a.bondingCurve!=null?pct(a.bondingCurve,0):(a.graduatedPool?'BONDED':'—');
+    el('dnaTiles').innerHTML=
+      tile('BUY 1M',pct(b1),b1==null?'':b1>=55?'g':b1<45?'r':'a',b1,'share of trades that were buys, last 60s')+
+      tile('BUY 5M',pct(b5),b5==null?'':b5>=55?'g':b5<45?'r':'a',b5,'share of trades that were buys, last 5 min')+
+      tile('FLOW 1M',(flow1>=0?'+':'')+fmtUsd(flow1),flow1>=0?'g':'r',null,'buy $ minus sell $, last 60s')+
+      tile('TX/MIN',(tpm/5).toFixed(0),'',Math.min(100,tpm/5),'trades per minute, 5 min average')+
+      tile('ORGANIC',pct(orgPct,orgPct!=null&&orgPct<10?1:0),orgPct==null?'':orgPct<10?'r':orgPct<30?'a':'g',orgPct,
+           'share of 5-min volume Jupiter scores as organic (not bots / wash)')+
+      tile('LINKED',st.linked?pct(st.linked.pct,1):'…',st.linked?(st.linked.pct>=15?'r':st.linked.pct>=7?'a':'g'):'',
+           st.linked?st.linked.pct:null,'supply held by top holders that share a funding wallet')+
+      tile('BUNDLE',au.bundlerStats?pct(au.bundlerStats.holdingPctATH):'—',
+           au.bundlerStats?(au.bundlerStats.holdingPctATH>=20?'r':au.bundlerStats.holdingPctATH>=10?'a':'g'):'',null,
+           'peak share of supply held by launch bundlers')+
+      tile('TOP10',pct(au.topHoldersPercentage),au.topHoldersPercentage>=35?'r':au.topHoldersPercentage>=22?'a':'',
+           au.topHoldersPercentage,'top 10 holders, curve and pools excluded')+
+      tile('MCAP',fmtUsd(a.mcap),'')+tile('LIQ',fmtUsd(a.liquidity),'')+
+      tile('CURVE',curve,'',a.bondingCurve,'pump.fun bonding curve progress')+
+      tile('AGE',age(a.createdAt||(a.firstPool&&a.firstPool.createdAt)),'');
+    el('dnaDev').innerHTML='holders <b>'+(a.holderCount!=null?Number(a.holderCount).toLocaleString():'—')+'</b>'+
+      ' · traders 5m <b>'+(s5.numTraders||0)+'</b> (net buyers <b>'+(s5.numNetBuyers||0)+'</b>)'+
+      ' · dev <b>'+(au.devMints!=null?Number(au.devMints).toLocaleString():'?')+'</b> launches, <b>'+(au.devMigrations||0)+'</b> bonded'+
+      (a.organicScoreLabel?' · organic score <b>'+a.organicScoreLabel+'</b>':'');
+    el('dnaFlags').innerHTML=F.list.map(function(x){return '<span class="df '+x[0]+'">'+x[1]+'</span>'}).join('');
+  }
+
+  /* ---------- helix ---------- */
+  var cv=el('dnaCv'), cx=cv.getContext('2d'), W=0,H=0,DPR=1;
+  function size(){ var r=cv.getBoundingClientRect(); DPR=window.devicePixelRatio||1;
+    W=Math.max(10,r.width); H=Math.max(10,r.height); cv.width=W*DPR; cv.height=H*DPR; cx.setTransform(DPR,0,0,DPR,0,0); }
+  var phase=0,lastT=performance.now(), SPEED=22; // px per second the tape scrolls left
+  function frame(t){
+    raf=null; if(MIN||document.hidden) return;
+    if(!W) size();
+    var dt=Math.min(0.1,(t-lastT)/1000); lastT=t;
+    var a=st.asset, s1=a&&a.stats1m||{}, s5=a&&a.stats5m||{};
+    var tpm=((s5.numBuys||0)+(s5.numSells||0))/5;
+    var b1=ratio(s1.numBuys||0,s1.numSells||0); if(b1==null) b1=50;
+    phase+=dt*(0.9+Math.min(3.2,tpm/25));               // busier coin, faster twist
+    var cy=H/2+4, A=H*0.30, k=0.075;
+    cx.clearRect(0,0,W,H);
+    // grid + scan line
+    cx.strokeStyle='rgba(90,21,24,0.18)'; cx.lineWidth=1; cx.beginPath();
+    for(var gx=(-(t/1000*SPEED)%24+24)%24; gx<W; gx+=24){ cx.moveTo(gx,0); cx.lineTo(gx,H); }
+    cx.moveTo(0,cy); cx.lineTo(W,cy); cx.stroke();
+    // sync-burst flash
+    var flash=0, fbuy=false; st.sync.forEach(function(s){ var age=(t-s.at)/1000; if(age<2.5){ var v=1-age/2.5; if(v>flash){flash=v;fbuy=s.buy;} } });
+    if(flash>0){ cx.fillStyle=fbuy?'rgba(255,176,32,'+(0.22*flash)+')':'rgba(255,40,50,'+(0.28*flash)+')'; cx.fillRect(0,0,W,H); }
+    // strand colors lean with the 1m buy share
+    var g=Math.round(120+135*(b1/100)), rr=Math.round(255-120*(b1/100));
+    function strand(off,col){
+      for(var x=0;x<=W;x+=3){
+        var ph=x*k+phase+off, y=cy+A*Math.sin(ph), z=Math.cos(ph);      // z: +1 front, -1 back
+        var r=0.8+1.1*(z+1)/2, al=0.18+0.55*(z+1)/2;
+        cx.fillStyle='rgba('+col+','+al.toFixed(3)+')';
+        cx.beginPath(); cx.arc(x,y,r,0,6.283); cx.fill();
+      }
+    }
+    strand(0,'62,'+g+',154');
+    strand(Math.PI,rr+',80,90');
+    // rungs (one per trade)
+    cx.globalCompositeOperation='lighter';
+    var now=t, keep=[];
+    st.trades.forEach(function(tr){
+      if(now<tr.born){ keep.push(tr); return; }
+      var x=W-(now-tr.born)/1000*SPEED; if(x<-20) return; keep.push(tr);
+      var ph=x*k+phase, yA=cy+A*Math.sin(ph), yB=cy+A*Math.sin(ph+Math.PI), zA=Math.cos(ph);
+      var sz=1.6+Math.min(7,Math.log10(tr.usd+1)*1.9);
+      var col=tr.mine?'255,200,60':tr.mev?'170,110,255':tr.buy?'62,232,154':'255,80,90';
+      var grd=cx.createLinearGradient(x,yA,x,yB);
+      grd.addColorStop(0,'rgba('+col+','+(tr.buy?0.75:0.12)+')'); grd.addColorStop(1,'rgba('+col+','+(tr.buy?0.12:0.75)+')');
+      cx.strokeStyle=grd; cx.lineWidth=tr.usd>300?2:1.1; cx.beginPath(); cx.moveTo(x,yA); cx.lineTo(x,yB); cx.stroke();
+      var by=tr.buy?yA:yB, depth=tr.buy?zA:-zA, al=0.45+0.5*(depth+1)/2;
+      cx.shadowBlur=tr.usd>300?14:6; cx.shadowColor='rgba('+col+',0.9)';
+      cx.fillStyle='rgba('+col+','+al.toFixed(3)+')'; cx.beginPath(); cx.arc(x,by,sz*(0.75+0.25*(depth+1)/2),0,6.283); cx.fill();
+      cx.shadowBlur=0;
+      if(tr.usd>=500||tr.mine){ cx.fillStyle='rgba('+col+',0.9)'; cx.font='9px JetBrains Mono,monospace';
+        cx.fillText(tr.mine?'YOU':fmtUsd(tr.usd),x+sz+2,by+(tr.buy?-sz-2:sz+9)); }
+    });
+    st.trades=keep;
+    cx.globalCompositeOperation='source-over';
+    // HUD
+    cx.font='9px Share Tech Mono,monospace'; cx.fillStyle='rgba(233,221,216,0.55)';
+    cx.fillText('BUY '+Math.round(b1)+'%  ·  '+tpm.toFixed(0)+' tx/m',6,11);
+    var idle=st.lastTx?(Date.now()-st.lastTx)/1000:0;
+    if(!st.mint){ cx.fillStyle='rgba(122,106,99,0.8)'; cx.fillText('no coin selected',W/2-40,cy-A-4); }
+    else if(idle>12){ cx.fillStyle='rgba(255,176,32,0.8)'; cx.fillText('tape stale '+Math.round(idle)+'s',W-78,11); }
+    if(flash>0){ cx.fillStyle=fbuy?'rgba(255,176,32,'+flash+')':'rgba(255,90,95,'+flash+')'; cx.font='bold 11px JetBrains Mono,monospace';
+      cx.fillText(fbuy?'SYNC BUY':'SYNC SELL',W-74,H-6); }
+    raf=requestAnimationFrame(frame);
+  }
+  function kick(){ if(!raf && !MIN && !document.hidden){ lastT=performance.now(); raf=requestAnimationFrame(frame); } }
+
+  /* ---------- timers ---------- */
+  function timers(){
+    [tA,tT,tH].forEach(function(x){ if(x) clearInterval(x); });
+    tA=tT=tH=null; if(!st.mint) return;
+    tA=setInterval(pullAsset,MIN?10000:4000);
+    if(!MIN){ tT=setInterval(pullTrades,2500); tH=setInterval(pullHolders,20000); }
+  }
+  function select(mint,sym,auto){
+    if(mint===st.mint){ if(sym) st.sym=sym; if(!auto) st.auto=false; paint(); return; }
+    st={mint:mint,sym:sym,auto:!!auto,asset:null,holders:null,trades:[],seen:{},mine:st.mine,sync:[],lastTx:0,err:null,linked:null,devFunded:null};
+    paint(); timers();
+    if(mint){ pullAsset().then(function(){ pullHolders(); }); pullTrades(); }
+    kick();
+  }
+  el('dnaHd').addEventListener('click',function(){
+    MIN=!MIN; try{localStorage.setItem('dnaMin',MIN?'1':'0');}catch(e){}
+    paint(); timers(); if(!MIN){ size(); pullTrades(); pullHolders(); kick(); }
+  });
+  window.addEventListener('resize',function(){ size(); });
+  document.addEventListener('visibilitychange',kick);
+  window.DNA={
+    set:function(m,s){ select(m||null,s,false); },
+    // a held coin fills the panel only when nothing was picked by hand
+    auto:function(m,s){ if(!st.mint||st.auto) select(m,s,true); },
+    mark:function(sig){ if(sig) st.mine[sig]=1; },
+    state:function(){ return st; }
+  };
+  size(); paint(); kick();
+})();
+</script>
+<!-- DNA:END -->
 <div id="log"></div>
 
 <script>
@@ -272,6 +601,17 @@ function ep(p){ return (BOOK==='paper'?'/api/paper':'/api')+p; }
 /* X-Sellbox tags every request from this box so the server lets it use the
    private RPC key; the main dashboard does not send it and runs on public. */
 async function jget(u){ var r=await fetch(BASE+u,{headers:{'X-Sellbox':'1'}}); return r.json(); }
+/* Errors this window hits on ITS side (could not reach the server, a confirm
+   poll that ran out) never reach the server on their own. Report them to
+   /api/clientlog so they land in orders.jsonl next to the server-side ones.
+   Fire-and-forget: a logging failure must never become a trading error. */
+function clientLog(what,label,err,sig,mint){
+  try{
+    fetch(BASE+'/api/clientlog',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({what:what,label:label,error:String(err||''),sig:sig||'',
+                           mint:mint||'',book:BOOK})}).catch(function(){});
+  }catch(e){}
+}
 async function jpost(u,b){
   var r=await fetch(BASE+u,{method:'POST',headers:{'Content-Type':'application/json','X-Sellbox':'1'},
                            body:JSON.stringify(b)});
@@ -289,15 +629,57 @@ function paintBuys(){
   Array.prototype.forEach.call(document.querySelectorAll('.bb'),function(b){
     b.disabled=!buyReady(); });
 }
-[0.05,0.1,0.25,0.5,1].forEach(function(a){
-  var b=document.createElement('button'); b.className='bb'; b.textContent=a+' ◎';
-  b.disabled=true; b.onclick=function(){ buy(a); }; $('buys').appendChild(b);
-});
+/* Preset buy sizes, editable with the small pencil and kept across sessions
+   (localStorage, same origin as the dashboard, so a PiP box sees them too).
+   Edited inline rather than via prompt(): Document PiP windows block dialogs. */
+var BUY_DEFAULT=[0.05,0.1,0.25,0.5,1];
+function validAmt(v){ v=parseFloat(v); return (v>0 && v<=100) ? Math.round(v*1e6)/1e6 : null; }
+function loadPresets(){
+  try{
+    var a=JSON.parse(localStorage.getItem('t8_buyPresets')||'null');
+    if(Array.isArray(a) && a.length===BUY_DEFAULT.length && a.every(function(x){ return validAmt(x)!==null; }))
+      return a.map(validAmt);
+  }catch(e){}
+  return BUY_DEFAULT.slice();
+}
+var PRESETS=loadPresets(), EDITING=false;
+function renderBuys(){
+  var box=$('buys'), keep=$('cbuy');
+  Array.prototype.slice.call(box.querySelectorAll('.bb,.bbEdit,#bbPen')).forEach(function(n){ n.remove(); });
+  PRESETS.forEach(function(a,i){
+    var el;
+    if(EDITING){
+      el=document.createElement('input'); el.className='bbEdit'; el.value=a;
+      el.addEventListener('keydown',function(e){ if(e.key==='Enter') togglePresetEdit(); else if(e.key==='Escape'){ EDITING=false; renderBuys(); } });
+    } else {
+      el=document.createElement('button'); el.className='bb'; el.textContent=a+' ◎';
+      el.disabled=!buyReady(); el.onclick=function(){ buy(a); };
+    }
+    box.insertBefore(el,keep);
+  });
+  var pen=document.createElement('button'); pen.id='bbPen';
+  pen.textContent=EDITING?'✓':'✎'; pen.title=EDITING?'save presets (Enter) — Esc cancels':'edit buy presets';
+  pen.onclick=togglePresetEdit;
+  box.appendChild(pen);
+}
+function togglePresetEdit(){
+  if(EDITING){
+    var vals=Array.prototype.map.call(document.querySelectorAll('.bbEdit'),function(i){ return validAmt(i.value); });
+    if(vals.some(function(v){ return v===null; })){
+      log('PRESETS NOT SAVED — each must be a number above 0 and at most 100 ◎','#ff5a5f'); return; }
+    PRESETS=vals;
+    try{ localStorage.setItem('t8_buyPresets',JSON.stringify(PRESETS)); }catch(e){}
+    log('BUY PRESETS → '+PRESETS.join(' / ')+' ◎','#ffb020');
+  }
+  EDITING=!EDITING; renderBuys();
+  if(EDITING){ var f=document.querySelector('.bbEdit'); if(f){ f.focus(); f.select(); } }
+}
 (function(){
   var i=document.createElement('input'); i.id='cbuy'; i.placeholder='custom ◎';
   i.addEventListener('keydown',function(e){
     if(e.key==='Enter'){ var a=parseFloat(i.value); if(a>0&&buyReady()) buy(a); }});
   $('buys').appendChild(i);
+  renderBuys();
 })();
 
 var caTimer=null;
@@ -334,6 +716,7 @@ $('ca').addEventListener('click',quickPaste);
 async function resolveCA(){
   var ca=($('ca').value||'').trim();
   TOK={mint:null,sym:null,ok:false}; paintBuys();
+  if(window.DNA) DNA.set(null);   // a held coin refills it on the next render
   if(!ca){ $('caInfo').textContent=''; return; }
   if(!SOL_RE.test(ca)){
     $('caInfo').innerHTML='<span style="color:#ff5a5f">not a Solana mint — this box is Solana-only</span>';
@@ -352,6 +735,7 @@ async function resolveCA(){
     return;
   }
   TOK={mint:ca, sym:j.symbol||ca.slice(0,4), ok:true};
+  if(window.DNA) DNA.set(ca, TOK.sym);
   $('caInfo').innerHTML='<b style="color:#e9ddd8">'+esc(TOK.sym)+'</b>'+
     (j.usdPrice?' <span style="color:#8a6a63">$'+Number(j.usdPrice).toPrecision(5)+'</span>':'')+
     (j.balance?' <span style="color:#ffb020">holding '+Number(j.balance).toLocaleString()+'</span>':'')+
@@ -359,15 +743,31 @@ async function resolveCA(){
   paintBuys();
 }
 
+/* ---------- setup label (pullback / breakout) ---------- */
+var SETUP=null;
+function paintSetup(){
+  Array.prototype.forEach.call(document.querySelectorAll('#setupRow .fm'),function(b){
+    b.classList.toggle('on', b.getAttribute('data-setup')===SETUP); });
+}
+Array.prototype.forEach.call(document.querySelectorAll('#setupRow .fm'),function(b){
+  b.addEventListener('click',function(){
+    var s=b.getAttribute('data-setup'); SETUP=(SETUP===s?null:s); paintSetup(); });
+});
+
 async function buy(sol){
   if(!buyReady()) return;
-  var label=(BOOK==='paper'?'PAPER ':'')+'BUY '+sol+' ◎ '+(TOK.sym||'');
+  var setup=SETUP;
+  var label=(BOOK==='paper'?'PAPER ':'')+'BUY '+sol+' ◎ '+(TOK.sym||'')+
+            (setup?' ['+setup.toUpperCase()+']':'');
   setBusy(true); log(label+' — SENDING… ['+mode.toUpperCase()+']','#ffb020');
   try{
-    var j=await jpost(ep('/buy'),{mint:TOK.mint,sol:sol,
+    var j=await jpost(ep('/buy'),{mint:TOK.mint,sol:sol,setup:setup,
                                   slippageBps:slipBps(),feeMode:mode,wait:false});
+    // Sent: the label belongs to THIS trade only. A failed send keeps it, so
+    // the retry carries the same label.
+    if(j && j.ok){ SETUP=null; paintSetup(); }
     report(j,label);
-  }catch(e){ var x=explainErr(e); log(label+' <b style="color:#ff5a5f">ERROR</b> — '+esc(x.t)+(x.hint?' <span style="color:#7a6a63">('+esc(x.hint)+')</span>':''),'#ff5a5f'); }
+  }catch(e){ clientLog('request_error',label,e,'',(typeof h!=='undefined'&&h&&h.mint)||TOK.mint); var x=explainErr(e); log(label+' <b style="color:#ff5a5f">ERROR</b> — '+esc(x.t)+(x.hint?' <span style="color:#7a6a63">('+esc(x.hint)+')</span>':''),'#ff5a5f'); }
   finally{ setBusy(false); }
   refresh();
 }
@@ -657,6 +1057,9 @@ function render(){
   if(!rows.length){ box.innerHTML='<div class="note">no token holdings over threshold</div>';
                     $('hidbar').innerHTML=''; return; }
   box.innerHTML='';
+  // GENOME follows the CA box; with it empty, it shows the first held coin.
+  if(window.DNA && !TOK.ok){ var vis=rows.filter(function(h){return !HIDDEN.has(h.mint)});
+    if(vis.length) DNA.auto(vis[0].mint, vis[0].symbol); }
   rows.forEach(function(h){
     var off=HIDDEN.has(h.mint);
     if(off && !showHidden) return;
@@ -697,6 +1100,9 @@ function render(){
     [10,25,50,100].forEach(function(p){
       var b=document.createElement('button'); b.className='sb'; b.textContent=p+'%';
       b.onclick=function(){ sell(h,p); }; bs.appendChild(b); });
+    var sy=d.querySelector('.sym');
+    if(sy){ sy.style.cursor='pointer'; sy.title='show in GENOME';
+            sy.onclick=function(){ if(window.DNA) DNA.set(h.mint,h.symbol); }; }
     box.appendChild(d);
   });
   // Hidden rows are never silently gone — the count stays on screen so a
@@ -724,6 +1130,16 @@ function fail(msg){
 
 /* ---------- sell ---------- */
 function slipBps(){ return Math.round(parseFloat($('slip').value||'3')*100); }
+/* SLIP% survives restarts. Stored only when it parses as a sane percentage, so
+   a half-typed "" or "1." never becomes the next session's slippage. */
+(function(){
+  var el=$('slip');
+  try{ var v=parseFloat(localStorage.getItem('t8_popSlip')); if(v>0&&v<=50) el.value=v; }catch(e){}
+  el.addEventListener('input',function(){
+    var v=parseFloat(el.value);
+    if(v>0&&v<=50){ try{ localStorage.setItem('t8_popSlip',String(v)); }catch(e){} }
+  });
+})();
 async function sell(h,pct){
   if(busy) return;
   var label=(BOOK==='paper'?'PAPER ':'')+'SELL '+pct+'% '+(h.symbol||'?');
@@ -732,7 +1148,7 @@ async function sell(h,pct){
     var j=await jpost(ep('/sell'),{mint:h.mint,pct:pct,slippageBps:slipBps(),
                                    feeMode:mode,wait:false});
     report(j,label);
-  }catch(e){ var x=explainErr(e); log(label+' <b style="color:#ff5a5f">ERROR</b> — '+esc(x.t)+(x.hint?' <span style="color:#7a6a63">('+esc(x.hint)+')</span>':''),'#ff5a5f'); }
+  }catch(e){ clientLog('request_error',label,e,'',(typeof h!=='undefined'&&h&&h.mint)||TOK.mint); var x=explainErr(e); log(label+' <b style="color:#ff5a5f">ERROR</b> — '+esc(x.t)+(x.hint?' <span style="color:#7a6a63">('+esc(x.hint)+')</span>':''),'#ff5a5f'); }
   finally{ setBusy(false); }
   refresh();
 }
@@ -768,6 +1184,7 @@ function explainErr(e){
 }
 
 function report(j,label){
+  if(window.DNA && j && j.signature) DNA.mark(j.signature);
   if(!j||!j.signature){
     var e=explainErr((j&&j.error)||'unknown');
     log(label+' <b style="color:#ff5a5f">FAILED</b> — '+esc(e.t)+
@@ -818,6 +1235,7 @@ async function poll(sig,label,scan){
       }
     }catch(e){}
   }
+  clientLog('poll_timeout',label,'confirm poll timed out after 30s',sig,'');
   log(label+' — confirm poll timed out, check solscan','#ff5a5f');
 }
 
@@ -857,6 +1275,29 @@ function paperPanel(){
     'fills. RESET starts a new epoch with a fresh bankroll and keeps the old rows in the file.'+
     (s.resets?' This book has been reset '+s.resets+'&times;.':'')+'</div>';
 }
+/* ---------- window opacity ----------
+   The page cannot make its own window see-through; the trader sets the
+   Windows alpha on the "TRADE BOX" window (POST /api/opacity). Saved here, and
+   re-applied every time this box opens. SOLID ON HOVER: full opacity while the
+   mouse is over the box, so it is never see-through while you click SELL. */
+var OPA={pct:100,hover:true,last:null,t:null,ok:null};
+try{ var _o=parseInt(localStorage.getItem('t8_opacity'),10); if(_o>=20&&_o<=100) OPA.pct=_o;
+     OPA.hover=localStorage.getItem('t8_opaHover')!=='0'; }catch(e){}
+function opaSave(){ try{ localStorage.setItem('t8_opacity',String(OPA.pct));
+  localStorage.setItem('t8_opaHover',OPA.hover?'1':'0'); }catch(e){} }
+function opaSend(a){
+  if(OPA.last===a) return; OPA.last=a;
+  clearTimeout(OPA.t);
+  OPA.t=setTimeout(async function(){
+    try{ var j=await jpost('/api/opacity',{alpha:a}); OPA.ok=!!(j&&j.ok);
+      if($('sOpaN')) $('sOpaN').textContent=OPA.ok?(j.windows?'':'no TRADE BOX window found'):'';
+    }catch(e){ OPA.ok=false; if($('sOpaN')) $('sOpaN').textContent='needs a trader restart'; }
+  },40);
+}
+document.documentElement.addEventListener('mouseenter',function(){ if(OPA.hover&&OPA.pct<100) opaSend(1); });
+document.documentElement.addEventListener('mouseleave',function(){ if(OPA.pct<100) opaSend(OPA.pct/100); });
+if(OPA.pct<100) setTimeout(function(){ opaSend(document.hasFocus()&&OPA.hover?1:OPA.pct/100); },800);
+
 function cogClose(){ var o=$('ovl'); if(o) o.remove(); }
 function cogOpen(){
   cogClose();
@@ -879,6 +1320,11 @@ function cogOpen(){
     '<div class="ovrow"><span class="lbl">MAX PX AGE</span><input id="sAge" value="'+(C.max_price_age_s==null?20:C.max_price_age_s)+'">'+
       '<span class="lbl" title="a price older than this blocks all selling — a dead feed must not look like a flat market">s before it refuses to act</span></div>'+
     '<div class="ovrow"><span class="lbl">SOUND</span><button class="fm'+(SOUND?' on':'')+'" id="sSnd">'+(SOUND?'ON':'OFF')+'</button></div>'+
+    '<div class="ovrow"><span class="lbl">OPACITY</span><input type="range" class="opa" id="sOpa" min="20" max="100" step="5" value="'+OPA.pct+'" style="flex:1;width:auto;accent-color:#ff8a5c">'+
+      '<span class="lbl" id="sOpaV" style="min-width:34px;text-align:right">'+OPA.pct+'%</span></div>'+
+    '<div class="ovrow"><span class="lbl" title="go fully solid while the mouse is over the box, see-through when it leaves">SOLID ON HOVER</span>'+
+      '<button class="fm'+(OPA.hover?' on':'')+'" id="sOpaH">'+(OPA.hover?'ON':'OFF')+'</button>'+
+      '<span class="lbl" id="sOpaN" style="margin-left:6px"></span></div>'+
     (per?'<h1 style="margin-top:12px">PER POSITION <span style="color:#7a6a63">(blank = use above)</span></h1>'+per:'')+
     paperPanel()+
     '<div class="ovnote"><b style="color:#e9ddd8">These limits live on the trader, not in this window.</b> '+
@@ -921,8 +1367,12 @@ function cogOpen(){
     if(SOUND) beep('tp');                 // also unlocks AudioContext on a gesture
     try{ localStorage.setItem('t8_tpsl_snd',SOUND?'1':'0'); }catch(e){} };
   $('sClose').onclick=function(){ commit(); cogClose(); };
-  Array.prototype.forEach.call(ov.querySelectorAll('input'),function(i){
+  Array.prototype.forEach.call(ov.querySelectorAll('input:not(.opa)'),function(i){
     i.addEventListener('change',commit); });
+  $('sOpa').addEventListener('input',function(){
+    OPA.pct=parseInt(this.value,10); $('sOpaV').textContent=OPA.pct+'%'; opaSave(); opaSend(OPA.pct/100); });
+  $('sOpaH').onclick=function(){ OPA.hover=!OPA.hover; opaSave();
+    this.textContent=OPA.hover?'ON':'OFF'; this.className='fm'+(OPA.hover?' on':''); };
 
   /* paper controls. Kept OUT of commit(): that function posts to
      /tpsl/config, and the fee model is a different endpoint on a different

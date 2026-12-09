@@ -29,7 +29,15 @@ On Windows, `sellbox.bat` opens the compact always-on-top trade box (`pin_topmos
 | `smart_exit.py`, `pyramid.py`, `flow_source.py`, `trade_context.py` | Flow-based exits (paper-enforced), scale-in policy (shadow only), pump.fun trade flow from RPC logs, decision context journaling |
 | `kol_source.py` | Ranks wallets from a public leaderboard with a Wilson lower bound so thin lucky records cannot outrank real ones |
 | `meme_agent.py`, `llm_router.py` | Optional LLM judge for new tokens (logged in shadow, does not place trades) |
+| `_trade_outcomes.py` | One row per closed position: 1-second price path from Jupiter's chart API, peaks and dips by 30s to 10m, first-touch times for TP/SL levels, entry and exit buy/sell ratios. `--summary` replays fixed TP/SL rules on the older and newer half separately |
+| `_candles_backfill.py`, `_send_benchmark.py` | Candle backfill around past fills; order landing rate before vs after a send change |
 | `evm_*.py`, `wallets_db.py` | EVM copy-trading module and cross-chain wallet registry (loaded at startup, so the `web3` packages are required) |
+
+## Pop-out trade box
+
+- **GENOME panel:** a live double helix of the selected coin's trades (buys on one strand, sells on the other, bead size = trade size) with buy share, dollar flow, organic-volume share, linked-wallet share (top holders funded by the same wallet), launch-bundle share, top-10 concentration, dev launch history and a heuristic risk score. Many sells from different wallets in the same second flash the helix red. Data comes from Jupiter's public datapi, fetched by the browser directly. Minimizable.
+- **Opacity:** a slider in settings makes the trade box window see-through (Windows only, via the layered-window alpha), with an option to go solid while the mouse is over it.
+- **Landing:** each signed transaction is fanned out to every configured RPC key at once and re-sent every second until it lands or 40 s pass. The fee is paid once and a signature can only execute once, so extra copies cost no SOL.
 
 ## Security
 
