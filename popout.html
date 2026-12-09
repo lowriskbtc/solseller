@@ -504,6 +504,20 @@
   function size(){ var r=cv.getBoundingClientRect(); DPR=window.devicePixelRatio||1;
     W=Math.max(10,r.width); H=Math.max(10,r.height); cv.width=W*DPR; cv.height=H*DPR; cx.setTransform(DPR,0,0,DPR,0,0); }
   var phase=0,lastT=performance.now(), SPEED=22; // px per second the tape scrolls left
+  /* Pressure bar behind the helix: buy DOLLARS vs sell dollars (size-weighted,
+     unlike the BUY % count). Live tape of the last 30s when it has 4+ trades,
+     else Jupiter's 1-minute volume, else 5-minute. Eased so it glides. */
+  var pressS=null;
+  function pressure(){
+    var now=Date.now(), b=0, s=0, n=0;
+    st.trades.forEach(function(t){ if(now-t.ts<=30000){ n++; if(t.buy) b+=t.usd; else s+=t.usd; } });
+    if(n>=4 && b+s>0) return {p:b/(b+s), b:b, s:s, src:'30s'};
+    var a=st.asset; if(!a) return null;
+    var s1=a.stats1m||{}, s5=a.stats5m||{};
+    if((s1.buyVolume||0)+(s1.sellVolume||0)>0) return {p:s1.buyVolume/(s1.buyVolume+s1.sellVolume), b:s1.buyVolume, s:s1.sellVolume, src:'1m'};
+    if((s5.buyVolume||0)+(s5.sellVolume||0)>0) return {p:s5.buyVolume/(s5.buyVolume+s5.sellVolume), b:s5.buyVolume, s:s5.sellVolume, src:'5m'};
+    return null;
+  }
   function frame(t){
     raf=null; if(MIN||document.hidden) return;
     if(!W) size();
@@ -518,6 +532,30 @@
     cx.strokeStyle='rgba(90,21,24,0.18)'; cx.lineWidth=1; cx.beginPath();
     for(var gx=(-(t/1000*SPEED)%24+24)%24; gx<W; gx+=24){ cx.moveTo(gx,0); cx.lineTo(gx,H); }
     cx.moveTo(0,cy); cx.lineTo(W,cy); cx.stroke();
+    // pressure bar (drawn first so the helix sits on top of it)
+    var PR=pressure();
+    if(PR){
+      pressS=pressS==null?PR.p:pressS+(PR.p-pressS)*Math.min(1,dt*3);
+      var bx=Math.round(W*pressS), top=14, bh=H-top-2;
+      var gB=cx.createLinearGradient(0,0,bx,0);
+      gB.addColorStop(0,'rgba(62,232,154,0.05)'); gB.addColorStop(1,'rgba(62,232,154,0.20)');
+      cx.fillStyle=gB; cx.fillRect(0,top,bx,bh);
+      var gS=cx.createLinearGradient(bx,0,W,0);
+      gS.addColorStop(0,'rgba(255,80,90,0.20)'); gS.addColorStop(1,'rgba(255,80,90,0.05)');
+      cx.fillStyle=gS; cx.fillRect(bx,top,W-bx,bh);
+      // the front line between buyers and sellers
+      cx.fillStyle=pressS>=0.5?'rgba(62,232,154,0.75)':'rgba(255,90,95,0.75)';
+      cx.fillRect(bx-1,top,2,bh);
+      cx.font='9px Share Tech Mono,monospace';
+      cx.fillStyle='rgba(62,232,154,0.85)';
+      cx.fillText('BUY '+fmtUsd(PR.b),4,H-5);
+      var sl='SELL '+fmtUsd(PR.s), sw=cx.measureText(sl).width;
+      cx.fillStyle='rgba(255,90,95,0.85)';
+      cx.fillText(sl,W-sw-4,H-5);
+      var pl=Math.round(pressS*100)+'% \u00b7 '+PR.src, pw=cx.measureText(pl).width;
+      cx.fillStyle='rgba(233,221,216,0.6)';
+      cx.fillText(pl,Math.max(70,Math.min(W-pw-70,bx-pw/2)),H-5);
+    } else { pressS=null; }
     // sync-burst flash
     var flash=0, fbuy=false; st.sync.forEach(function(s){ var age=(t-s.at)/1000; if(age<2.5){ var v=1-age/2.5; if(v>flash){flash=v;fbuy=s.buy;} } });
     if(flash>0){ cx.fillStyle=fbuy?'rgba(255,176,32,'+(0.22*flash)+')':'rgba(255,40,50,'+(0.28*flash)+')'; cx.fillRect(0,0,W,H); }
@@ -561,7 +599,7 @@
     if(!st.mint){ cx.fillStyle='rgba(122,106,99,0.8)'; cx.fillText('no coin selected',W/2-40,cy-A-4); }
     else if(idle>12){ cx.fillStyle='rgba(255,176,32,0.8)'; cx.fillText('tape stale '+Math.round(idle)+'s',W-78,11); }
     if(flash>0){ cx.fillStyle=fbuy?'rgba(255,176,32,'+flash+')':'rgba(255,90,95,'+flash+')'; cx.font='bold 11px JetBrains Mono,monospace';
-      cx.fillText(fbuy?'SYNC BUY':'SYNC SELL',W-74,H-6); }
+      cx.fillText(fbuy?'SYNC BUY':'SYNC SELL',W-74,26); }
     raf=requestAnimationFrame(frame);
   }
   function kick(){ if(!raf && !MIN && !document.hidden){ lastT=performance.now(); raf=requestAnimationFrame(frame); } }
