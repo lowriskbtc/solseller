@@ -1531,6 +1531,22 @@ def sign_and_send(swap_tx_b64, mev_protect=True):
 REBROADCAST_S = float(os.environ.get("REBROADCAST_S", "1.0"))
 REBROADCAST_FOR_S = float(os.environ.get("REBROADCAST_FOR_S", "40"))
 _SETTLED = {}           # sig -> time confirm() reached a terminal status
+# sig -> (status, err, ts) as OUR confirm() loop last saw it (2026-12-09).
+# /api/tx used to spend its own getSignatureStatuses per poll on a signature
+# the confirm thread was already polling every 0.3s; the box polled every
+# 0.6s on top. Now /api/tx answers from here with no RPC, so the box can
+# poll every 0.25s for free and sees "confirmed" within a quarter second of
+# the trader seeing it.
+_TX_STATUS = {}
+
+
+def _tx_note(sig, status, err=None):
+    now = time.time()
+    _TX_STATUS[sig] = (status, err, now)
+    if len(_TX_STATUS) > 400:
+        for k, v in list(_TX_STATUS.items()):
+            if now - v[2] > 600:
+                _TX_STATUS.pop(k, None)
 
 
 def _rebroadcast(signed_b64, sig):
@@ -1591,14 +1607,17 @@ def confirm(sig, timeout_s=45):
         if st:
             if st.get("err"):
                 _SETTLED[sig] = time.time()
+                _tx_note(sig, "failed", st["err"])
                 return "failed", st["err"]
             if st.get("confirmationStatus") in ("confirmed", "finalized"):
                 _SETTLED[sig] = time.time()
+                _tx_note(sig, "confirmed")
                 return "confirmed", None
             if st.get("confirmationStatus") == "processed":
                 _SETTLED.setdefault(sig, time.time())   # in a block: stop re-sending
         time.sleep(0.3)   # slots are ~0.4s; 0.5s overshot a landed tx by half a slot
     _SETTLED[sig] = time.time()
+    _tx_note(sig, "timeout")
     return "timeout", None
 
 
@@ -1953,6 +1972,7 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
             else:
                 _journal(*confirm(sig))
 
+        _tx_note(sig, "pending")
         threading.Thread(target=_confirm_and_journal, daemon=True).start()
 
     return {
@@ -6250,7 +6270,20 @@ def explain_tx_failure(sig, err=None):
 
 @app.route("/api/tx/<sig>")
 def api_tx_status(sig):
-    """Landed-status poll for fast-ack buys/sells (one pooled ~160ms RPC)."""
+    """Landed-status poll for fast-ack buys/sells.
+
+    A signature our own confirm thread is watching is answered from
+    _TX_STATUS with no RPC. Anything else (or a confirm that timed out) still
+    gets the one pooled getSignatureStatuses it always did."""
+    ent = _TX_STATUS.get(sig)
+    if ent and ent[0] == "confirmed":
+        return jsonify({"ok": True, "status": "confirmed", "src": "trader"})
+    if ent and ent[0] == "failed":
+        info = explain_tx_failure(sig, ent[1])
+        return jsonify({"ok": True, "status": "failed",
+                        "error": json.dumps(ent[1]), **info})
+    if ent and ent[0] == "pending" and time.time() - ent[2] < 50:
+        return jsonify({"ok": True, "status": "pending", "src": "trader"})
     try:
         st = rpc("getSignatureStatuses", [[sig]], trade=True)["value"][0]
     except Exception as e:

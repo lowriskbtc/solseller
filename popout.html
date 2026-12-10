@@ -87,6 +87,10 @@
   #bbPen:hover{color:#e9ddd8;border-color:#4a1418}
   .row{padding:7px 10px;border-bottom:1px solid #1a0e0f}
   .r1{display:flex;align-items:center;gap:6px}
+  .row.pend{background:rgba(255,176,32,.05)}
+  .row.pend .amt{color:#ffb020}
+  @keyframes pendBlink{50%{opacity:.35}}
+  .row.pend .usd{color:#7a6a63;animation:pendBlink 1s infinite}
   .sym{color:#e9ddd8;font-size:12px;font-weight:700}
   .usd{color:#3ee89a;font-size:12px;font-weight:700}
   .amt{color:#7a6a63;font-size:10px}
@@ -898,6 +902,9 @@ async function buy(sol){
     // Sent: the label belongs to THIS trade only. A failed send keeps it, so
     // the retry carries the same label.
     if(j && j.ok){ SETUP=null; paintSetup(); }
+    if(j && j.signature && j.status==='submitted' && TOK.mint){
+      PENDBUY[TOK.mint]={sym:TOK.sym||TOK.mint.slice(0,4), sol:sol, ts:Date.now(), sig:j.signature, ok:false};
+      render(); }
     report(j,label);
   }catch(e){ clientLog('request_error',label,e,'',(typeof h!=='undefined'&&h&&h.mint)||TOK.mint); var x=explainErr(e); log(label+' <b style="color:#ff5a5f">ERROR</b> — '+esc(x.t)+(x.hint?' <span style="color:#7a6a63">('+esc(x.hint)+')</span>':''),'#ff5a5f'); }
   finally{ setBusy(false); }
@@ -1193,11 +1200,40 @@ async function toggleArm(){
   refresh();
 }
 
+/* A BUY SHOWS THE MOMENT IT IS SENT (2026-12-09). Until the trader's
+   holdings snapshot has the coin, it sits here as a pending row: amber
+   "landing" while the tx is in flight, "confirmed" once it lands. It goes
+   away when the real row arrives, when the tx fails, or after 45s. No price,
+   no sell buttons: there is nothing to sell until it lands. */
+var PENDBUY={};
+function pendSettle(sig,ok){
+  Object.keys(PENDBUY).forEach(function(m){
+    if(PENDBUY[m].sig!==sig) return;
+    if(ok) PENDBUY[m].ok=true; else delete PENDBUY[m];
+  });
+  render();
+}
+function pendRows(){
+  var held={}, out=[], now=Date.now();
+  rows.forEach(function(h){ held[h.mint]=1; });
+  Object.keys(PENDBUY).forEach(function(m){
+    var p=PENDBUY[m];
+    if(held[m] || now-p.ts>45000){ delete PENDBUY[m]; return; }
+    var d=document.createElement('div'); d.className='row pend';
+    d.innerHTML='<div class="r1"><span class="sym" data-gm="'+esc(m)+'" style="cursor:pointer">'+esc(p.sym)+'</span>'+
+      '<span class="amt">BUYING '+p.sol+' \u25ce</span><span style="flex:1"></span>'+
+      '<span class="usd">'+(p.ok?'confirmed, loading':'landing')+'\u2026</span></div>';
+    out.push(d);
+  });
+  return out;
+}
 function render(){
   var box=$('body');
-  if(!rows.length){ box.innerHTML='<div class="note">no token holdings over threshold</div>';
+  var pend=pendRows();
+  if(!rows.length && !pend.length){ box.innerHTML='<div class="note">no token holdings over threshold</div>';
                     $('hidbar').innerHTML=''; return; }
   box.innerHTML='';
+  pend.forEach(function(d){ box.appendChild(d); });
   // GENOME follows the CA box; with it empty, it shows the first held coin.
   if(window.DNA && !TOK.ok){ var vis=rows.filter(function(h){return !HIDDEN.has(h.mint)});
     if(vis.length) DNA.auto(vis[0].mint, vis[0].symbol); }
@@ -1372,8 +1408,10 @@ function settleRefresh(){
   });
 }
 async function poll(sig,label,scan){
-  for(var i=0;i<50;i++){
-    await new Promise(function(r){ setTimeout(r,600); });
+  // 0.25s, not 0.6s: the trader answers this from its own confirm loop with no
+  // RPC (see /api/tx), so a faster poll costs nothing. Same 30s budget.
+  for(var i=0;i<120;i++){
+    await new Promise(function(r){ setTimeout(r,250); });
     try{
       var s=await jget('/api/tx/'+sig);
       if(s.status==='confirmed'||s.status==='failed'){
@@ -1394,6 +1432,7 @@ async function poll(sig,label,scan){
         log(label+' → <b style="color:'+(ok?'#3ee89a':'#ff5a5f')+'">'+s.status.toUpperCase()+'</b>'+
             (scan?' <a href="'+esc(scan)+'" target="_blank">solscan</a>':'')+detail,
             ok?'#3ee89a':'#ff5a5f');
+        pendSettle(sig,ok);
         refresh();
         if(ok) settleRefresh();
         return;
