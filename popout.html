@@ -868,7 +868,7 @@ async function resolveCA(){
   }
   TOK={mint:ca, sym:j.symbol||ca.slice(0,4), ok:true};
   if(window.DNA) DNA.set(ca, TOK.sym);
-  $('caInfo').innerHTML='<b style="color:#e9ddd8">'+esc(TOK.sym)+'</b>'+
+  $('caInfo').innerHTML='<b style="color:#e9ddd8;cursor:pointer" title="open the gmgn chart" data-gm="'+esc(ca)+'">'+esc(TOK.sym)+'</b>'+
     (j.usdPrice?' <span style="color:#8a6a63">$'+Number(j.usdPrice).toPrecision(5)+'</span>':'')+
     (j.balance?' <span style="color:#ffb020">holding '+Number(j.balance).toLocaleString()+'</span>':'')+
     ' <a class="chartlink" target="_blank" href="https://gmgn.ai/sol/token/'+esc(ca)+'">GMGN</a>';
@@ -1242,8 +1242,8 @@ function render(){
       var b=document.createElement('button'); b.className='sb'; b.textContent=p+'%';
       b.onclick=function(){ sell(h,p); }; bs.appendChild(b); });
     var sy=d.querySelector('.sym');
-    if(sy){ sy.style.cursor='pointer'; sy.title='show in GENOME';
-            sy.onclick=function(){ if(window.DNA) DNA.set(h.mint,h.symbol); }; }
+    if(sy){ sy.style.cursor='pointer'; sy.title='open the gmgn chart (also shows it in GENOME)';
+            sy.onclick=function(){ if(window.DNA) DNA.set(h.mint,h.symbol); openGmgn(h.mint); }; }
     box.appendChild(d);
   });
   // Hidden rows are never silently gone — the count stays on screen so a
@@ -1353,6 +1353,17 @@ function report(j,label){
    price (it reads the landed transaction first). Re-read its snapshot a few
    times over the next 8s instead of waiting for the 3s poll. Each read is a
    local cached snapshot, no RPC. */
+/* One named tab for charts: clicking coin after coin swaps the chart in
+   that tab instead of piling up a new tab per click. */
+function openGmgn(mint){
+  if(!mint) return;
+  var w=window.open('https://gmgn.ai/sol/token/'+encodeURIComponent(mint),'gmgn_chart');
+  try{ if(w) w.focus(); }catch(e){}
+}
+document.addEventListener('click',function(e){
+  var t=e.target&&e.target.closest?e.target.closest('[data-gm]'):null;
+  if(t) openGmgn(t.getAttribute('data-gm'));
+});
 var settleT=[];
 function settleRefresh(){
   settleT.forEach(clearTimeout); settleT=[];
