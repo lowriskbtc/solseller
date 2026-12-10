@@ -54,6 +54,7 @@
   *{box-sizing:border-box}
   html,body{margin:0;background:#090708;color:#e9ddd8;font-family:'JetBrains Mono',monospace;font-size:12px}
   body{padding:0 0 8px}
+  canvas{filter:brightness(var(--tbi,1))}
   a{color:#8a6a63}
   .bar{display:flex;align-items:center;gap:5px;padding:7px 10px;border-bottom:1px solid #2a0f11;
        flex-wrap:wrap;position:relative}
@@ -1420,6 +1421,18 @@ function paperPanel(){
    re-applied every time this box opens. SOLID ON HOVER: full opacity while the
    mouse is over the box, so it is never see-through while you click SELL. */
 var OPA={pct:100,hover:true,last:null,t:null,ok:null};
+/* TEXT BRIGHTNESS. A brightness filter on the root element lifts every grey
+   label without touching layout (on the root it does not re-anchor the fixed
+   settings overlay). Black backgrounds stay near-black because brightness
+   multiplies. The helix canvas gets the inverse so only the UI text moves. */
+var TB=100;
+try{ var _tb=parseInt(localStorage.getItem('t8_tb'),10); if(_tb>=60&&_tb<=200) TB=_tb; }catch(e){}
+function tbApply(){
+  var r=document.documentElement;
+  r.style.filter=TB===100?'':'brightness('+(TB/100)+')';
+  r.style.setProperty('--tbi',(100/TB).toFixed(4));
+}
+tbApply();
 try{ var _o=parseInt(localStorage.getItem('t8_opacity'),10); if(_o>=20&&_o<=100) OPA.pct=_o;
      OPA.hover=localStorage.getItem('t8_opaHover')!=='0'; }catch(e){}
 function opaSave(){ try{ localStorage.setItem('t8_opacity',String(OPA.pct));
@@ -1469,6 +1482,8 @@ function cogOpen(){
       'A rug that dumps in one second is over before anything can sell.'+
       (C.dump_on==null?' <span class="dn">Trader restart needed before this works.</span>':'')+'</div>'+
     '<div class="ovrow"><span class="lbl">SOUND</span><button class="fm'+(SOUND?' on':'')+'" id="sSnd">'+(SOUND?'ON':'OFF')+'</button></div>'+
+    '<div class="ovrow"><span class="lbl" title="brighten dim labels and numbers; 100% = original">TEXT BRIGHT</span><input type="range" class="opa" id="sTb" min="60" max="200" step="10" value="'+TB+'" style="flex:1;width:auto;accent-color:#ff8a5c">'+
+      '<span class="lbl" id="sTbV" style="min-width:34px;text-align:right">'+TB+'%</span></div>'+
     '<div class="ovrow"><span class="lbl">OPACITY</span><input type="range" class="opa" id="sOpa" min="20" max="100" step="5" value="'+OPA.pct+'" style="flex:1;width:auto;accent-color:#ff8a5c">'+
       '<span class="lbl" id="sOpaV" style="min-width:34px;text-align:right">'+OPA.pct+'%</span></div>'+
     '<div class="ovrow"><span class="lbl" title="hovering a GENOME tile or flag shows it large with what it means">GENOME ZOOM</span>'+
@@ -1526,6 +1541,9 @@ function cogOpen(){
     log('dump guard '+(on?'ON':'OFF')+(on&&!SRV.armed?' (needs ARM to sell)':''),'#ffb020'); };
   Array.prototype.forEach.call(ov.querySelectorAll('input:not(.opa)'),function(i){
     i.addEventListener('change',commit); });
+  $('sTb').addEventListener('input',function(){
+    TB=parseInt(this.value,10); $('sTbV').textContent=TB+'%'; tbApply();
+    try{ localStorage.setItem('t8_tb',String(TB)); }catch(e){} });
   $('sOpa').addEventListener('input',function(){
     OPA.pct=parseInt(this.value,10); $('sOpaV').textContent=OPA.pct+'%'; opaSave(); opaSend(OPA.pct/100); });
   $('sZoom').onclick=function(){ var on=window.DNA?DNA.zoom(!DNA.zoom()):false;
