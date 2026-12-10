@@ -170,6 +170,7 @@
   <span class="lbl">SLIP%</span><input id="slip" value="{{SLIP}}">
   <button id="book" class="fm" title="live wallet / paper book">LIVE</button>
   <button id="arm" class="fm" title="auto-sell">ARM</button>
+  <button id="rfr" class="fm" title="refresh positions: re-read the wallet now">&#8635;</button>
   <button id="cog" class="fm" title="TP / SL settings">&#9881;</button>
   <div id="feeNote"></div>
 </div>
@@ -1347,6 +1348,18 @@ function report(j,label){
   }
 }
 
+/* The trader updates its holdings a moment AFTER the confirmation this box
+   sees: about 0.2s for the balance, and up to a few seconds for the entry
+   price (it reads the landed transaction first). Re-read its snapshot a few
+   times over the next 8s instead of waiting for the 3s poll. Each read is a
+   local cached snapshot, no RPC. */
+var settleT=[];
+function settleRefresh(){
+  settleT.forEach(clearTimeout); settleT=[];
+  [300,700,1200,2000,3000,4500,6000,8000].forEach(function(ms){
+    settleT.push(setTimeout(function(){ refresh(); },ms));
+  });
+}
 async function poll(sig,label,scan){
   for(var i=0;i<50;i++){
     await new Promise(function(r){ setTimeout(r,600); });
@@ -1371,6 +1384,7 @@ async function poll(sig,label,scan){
             (scan?' <a href="'+esc(scan)+'" target="_blank">solscan</a>':'')+detail,
             ok?'#3ee89a':'#ff5a5f');
         refresh();
+        if(ok) settleRefresh();
         return;
       }
     }catch(e){}
@@ -1624,6 +1638,26 @@ function pollsSet(ms){
   timerMs=ms; timer=setInterval(tickView,ms);
 }
 async function tickView(){ await refresh(); checkAlerts(); }
+/* REFRESH (12-09). The 3 s poll only re-reads the executor's snapshot, and the
+   executor re-scans the wallet every 60 s or after a fill. This button makes it
+   re-scan NOW (/tpsl/rescan, max once per 5 s server-side), then repaints. If the
+   trader predates the endpoint it still repaints, and the tooltip says why. */
+(function(){
+  var b=$('rfr'); if(!b) return;
+  b.onclick=async function(){
+    if(b.disabled) return;
+    b.disabled=true; b.textContent='…';
+    var note='refreshed '+new Date().toLocaleTimeString();
+    try{
+      var r=await jpost(ep('/tpsl/rescan'),{});
+      if(r&&r.skipped) note='just refreshed, wait '+r.retry_in_s+'s';
+      else if(!r||!r.ok) note='refresh failed: '+((r&&r.error)||'?');
+    }catch(e){ note='re-read only (restart the trader to enable a full rescan)'; }
+    try{ await tickView(); }catch(e){}
+    b.title=note+' | click to re-read the wallet now';
+    b.textContent='↻'; b.disabled=false;
+  };
+})();
 document.addEventListener('visibilitychange',function(){
   if(document.hidden){ pollsSet(COLD_MS); }
   else { tickView(); pollsSet(HOT_MS); }

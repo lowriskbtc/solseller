@@ -1832,6 +1832,22 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
     trade_info["sent_host"] = sent_host
 
     def _journal(status, err=None):
+        # SHOW THE FILL NOW (2026-12-09). The holdings refresh used to run only
+        # in _after_fill, i.e. after _chain_fill's getTransaction retries
+        # (0.6s apart, up to 4) and the journal write. The trade box polls the
+        # same confirmation and repainted the instant it saw "confirmed", so it
+        # read the snapshot from BEFORE the trade and then sat on it until its
+        # next 3s poll. A second refresh, here, puts the new balance in the
+        # snapshot ~0.2s after confirm. The basis catches up on the refresh in
+        # _after_fill; tpsl.refresh_holdings drops whichever finishes out of
+        # order, so this early one can never overwrite it.
+        if status == "confirmed":
+            try:
+                if TPSL is not None:
+                    threading.Thread(target=TPSL.refresh_holdings,
+                                     args=("post-confirm",), daemon=True).start()
+            except Exception:
+                pass
         if journal:
             # seconds from send to a final status; taken BEFORE the chain-fill
             # read so it measures landing, not our own bookkeeping
@@ -1851,9 +1867,11 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
             # confirmed tx has a fill to read; "failed"/"timeout" rows keep the
             # quote and stay marked unverified, which is what excludes them from
             # the basis anyway. See _chain_fill for why this matters.
-            fill, drift = "quote", None
+            fill, drift, chain_s = "quote", None, None
             if status == "confirmed":
+                _t_cf = time.time()
                 real = _chain_fill(sig, mint, side)
+                chain_s = round(time.time() - _t_cf, 2)
                 if real:
                     if side == "buy" and real.get("token_raw"):
                         drift = real["token_raw"] / token_raw - 1 if token_raw else None
@@ -1875,6 +1893,9 @@ def execute_swap(input_mint, output_mint, amount_raw, slippage_bps,
                 # to be dug out of the chain by hand afterwards.
                 "err": (json.dumps(err) if err else None),
                 **trade_info, "land_s": land_s,
+                # how long reading the landed tx took; the holdings refresh
+                # that sets the basis waits on it
+                "chain_s": chain_s,
             })
         except Exception:
             pass
@@ -4818,6 +4839,38 @@ def api_ctx():
         except Exception:
             st[name + "_rows"] = 0
     return jsonify({"ok": True, **st})
+
+
+_RESCAN_LAST = {"live": 0.0, "paper": 0.0}
+_RESCAN_MIN_S = 5.0
+
+
+def _rescan(ex, book):
+    """REFRESH button (Sterling 12-09). The executor re-reads holdings only every
+    60 s or right after a fill, so a position changed elsewhere (gmgn, a phone
+    wallet, a transfer) could sit stale in the box for up to a minute. This runs
+    the same refresh_holdings() a fill triggers. One holdings scan per click, at
+    most one per 5 s per book, so mashing the button cannot burn the RPC key."""
+    now = time.time()
+    if now - _RESCAN_LAST[book] < _RESCAN_MIN_S:
+        return jsonify({"ok": True, "skipped": "cooldown",
+                        "retry_in_s": round(_RESCAN_MIN_S - (now - _RESCAN_LAST[book]), 1)})
+    _RESCAN_LAST[book] = now
+    ok = ex.refresh_holdings("manual")
+    return jsonify({"ok": bool(ok), "error": None if ok else getattr(ex, "_last_err", "refresh failed")})
+
+
+@app.route("/api/tpsl/rescan", methods=["POST"])
+def api_tpsl_rescan():
+    if TPSL is None:
+        return jsonify({"ok": False, "error": "executor not running"}), 503
+    return _rescan(TPSL, "live")
+
+
+@app.route("/api/paper/tpsl/rescan", methods=["POST"])
+def api_paper_tpsl_rescan():
+    bad = _paper_ready()
+    return bad or _rescan(PAPER_TPSL, "paper")
 
 
 @app.route("/api/tpsl/arm", methods=["POST"])

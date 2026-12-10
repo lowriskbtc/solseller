@@ -628,6 +628,9 @@ class Executor:
         self._stop = threading.Event()
         self._thread = None
         self._hold_due = 0.0
+        self._hold_seq = 0        # refresh_holdings calls started
+        self._hold_applied = 0    # newest one whose result is in _rows
+        self._hold_ts = 0.0       # when _rows was last replaced
         self._px_due = 0.0
         self._holds_running = False
         self._px_running = False
@@ -742,6 +745,13 @@ class Executor:
         fill so a new position is protected within a second of landing rather
         than up to a minute later.
         """
+        # Two refreshes can now overlap (an early one at confirm and the one
+        # after the journal write). Only the one that STARTED later may land:
+        # an older read finishing second would put back a snapshot from
+        # before the trade, or one without the new cost basis.
+        with self._lock:
+            self._hold_seq += 1
+            my = self._hold_seq
         try:
             h = self.d.holdings()
         except Exception as e:
@@ -749,6 +759,10 @@ class Executor:
             return False
         rows = h.get("holdings") or []
         with self._lock:
+            if my < self._hold_applied:
+                return True
+            self._hold_applied = my
+            self._hold_ts = self.d.now()
             self._rows = rows
             self._total_usd = h.get("total_usd")
             self._sol_balance = h.get("sol_balance")
@@ -1482,4 +1496,5 @@ class Executor:
                 # the wallet totals too -- that keeps the trade box on ZERO
                 # trade-class RPC of its own instead of a /api/holdings every 6s.
                 "total_usd": self._total_usd, "sol_balance": self._sol_balance,
+                "holdings_ts": self._hold_ts,
                 "running": bool(self._thread and self._thread.is_alive())}
