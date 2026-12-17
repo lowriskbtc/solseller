@@ -134,6 +134,20 @@
            margin:0 6px;padding:6px 8px;font-size:9px;color:#8a6a63;line-height:1.45;
            background:#0d090a;border:1px solid #3a1014}
   #tot{padding:6px 10px 0;text-align:right;font-size:11px;color:#ffb020}
+  /* session strip + guardrails (2026-12-16) */
+  #sess{display:none;align-items:center;gap:8px;padding:4px 10px;border-bottom:1px solid #2a0f11;
+        font-family:'Share Tech Mono',monospace;font-size:10px;letter-spacing:.5px;color:#9a8a83}
+  #sess.on{display:flex}
+  #sess .w{margin-left:auto;font-weight:700}
+  #sess.warn{background:#1c1405}#sess.warn .w{color:#ffb020}
+  #sess.lock{background:#1f0809}#sess.lock .w{color:#ff5a5f}
+  #sess .up{color:#3ee89a}#sess .dn{color:#ff5a5f}
+  #sessNew{background:none;border:1px solid #3a2a28;color:#7a6a63;font-size:9px;padding:0 4px;cursor:pointer}
+  #armWarn{display:none;margin-top:5px;font-size:10px;color:#ffb020;font-family:'Share Tech Mono',monospace;letter-spacing:.5px}
+  #armWarn b{cursor:pointer;border:1px solid #ffb020;padding:0 4px;margin-left:4px}
+  .bb.unarmed{border-color:#7a5a10}
+  .bb.sure{background:#3a2a05;color:#ffb020;border-color:#ffb020}
+  .bb.locked{background:#1f0809;color:#ff5a5f;border-color:#5a1518}
 
   /* ---- PAPER SKIN ----
      A whole-window repaint, not a badge. The point is that you cannot glance
@@ -180,11 +194,13 @@
 </div>
 <div id="paperbar">PAPER &mdash; SIMULATED, NO REAL SOL<span class="eq" id="paperEq"></span></div>
 <div id="alerts"></div>
+<div id="sess"></div>
 
 <div id="cabuy">
   <input id="ca" placeholder="paste CA to quick-buy" spellcheck="false" autocomplete="off">
   <div id="caInfo"></div>
   <div class="buys" id="buys"></div>
+  <div id="armWarn"></div>
   <!-- His setup label, recorded with the buy (trades.jsonl "setup" and every
        trade_context snapshot). Clears after each buy that is sent, so a label
        is never silently carried onto the next trade: forgetting to click it
@@ -192,6 +208,12 @@
   <div id="setupRow"><span class="lbl">SETUP</span>
     <button class="fm" data-setup="pullback">PULLBACK</button>
     <button class="fm" data-setup="breakout">BREAKOUT</button>
+  </div>
+  <!-- ASK CLAUDE (12-09): sends the coin shown in GENOME (or the CA box) to his Claude
+       chat. Outside #setupRow on purpose: that row's .fm buttons are setup labels. -->
+  <div id="askRow" style="display:flex;align-items:center;gap:6px;margin-top:6px">
+    <button id="askc" class="fm" style="flex:0 0 auto" title="send this coin to the Claude chat for a read">ASK CLAUDE</button>
+    <span id="askNote" style="font-size:9px;color:#7a6a63"></span>
   </div>
 </div>
 
@@ -239,7 +261,8 @@
   #dna.zoom .df:hover{filter:brightness(1.4)}
   #dna.min #dnaBody{display:none}
   #dnaCv{display:block;width:100%;height:112px;border:1px solid #1d0c0e;background:#060405}
-  #dnaTiles{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-top:5px}
+  #dnaTiles,#dnaMom{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-top:5px}
+  #dnaMom{margin-top:3px}
   .dt{border:1px solid #1d0c0e;background:#0a0708;padding:3px 5px 4px;min-width:0}
   .dt .k{font-family:'Share Tech Mono',monospace;font-size:8.5px;letter-spacing:1px;color:#6a5a55}
   .dt .v{font-size:11.5px;font-weight:700;color:#e9ddd8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -262,6 +285,7 @@
   </div>
   <div id="dnaBody">
     <canvas id="dnaCv"></canvas>
+    <div id="dnaMom"></div>
     <div id="dnaTiles"></div>
     <div id="dnaDev"></div>
     <div id="dnaFlags"></div>
@@ -272,7 +296,7 @@
 (function(){
   var API='https://datapi.jup.ag';
   var el=function(i){return document.getElementById(i)};
-  var st={mint:null,sym:null,auto:false,asset:null,holders:null,trades:[],seen:{},mine:{},
+  var st={mint:null,sym:null,auto:false,asset:null,holders:null,trades:[],pxh:[],seen:{},mine:{},
           sync:[],lastTx:0,err:null,linked:null,devFunded:null};
   var MIN=false; try{MIN=localStorage.getItem('dnaMin')==='1';}catch(e){}
   var tA=null,tT=null,tH=null,raf=null;
@@ -307,14 +331,20 @@
         st.seen[t.txHash]=1;
         var usd=+t.usdVolume||0;
         st.trades.push({buy:t.type==='buy',usd:usd,mev:!!t.isMev,mine:!!st.mine[t.txHash],
+          px:(t.isValidPrice===false?0:(+t.usdPrice||0)),
           who:t.traderAddress,ts:Date.parse(t.timestamp),
           // spread a batch over the poll gap so it flows in, not lands in a clump.
           // On first load, back-date so the helix starts full instead of empty.
           born:first?now-(fresh.length-i)*600:now+i*(2400/Math.max(fresh.length,1))});
       });
+      fresh.forEach(function(t){ var px=t.isValidPrice===false?0:(+t.usdPrice||0);
+        if(px>0&&!t.isMev) st.pxh.push({ts:Date.parse(t.timestamp),px:px}); });
+      st.pxh.sort(function(a,b){return a.ts-b.ts});
+      var cut=Date.now()-180000; st.pxh=st.pxh.filter(function(x){return x.ts>=cut}).slice(-600);
       st.lastTx=Date.now();
       detectSync(fresh);
       if(st.trades.length>220) st.trades=st.trades.slice(-220);
+      momPaint();
     }catch(e){}
   }
   async function pullHolders(){
@@ -395,7 +425,7 @@
     el('dnaSym').textContent=st.mint?(st.sym||(st.asset&&st.asset.symbol)||st.mint.slice(0,4))+(st.auto?' ·held':''):'—';
     var a=st.asset, R=el('dnaRisk');
     if(!st.mint){ el('dnaMini').textContent='paste a CA or hold a coin'; R.textContent='—'; R.className='';
-      el('dnaTiles').innerHTML=''; el('dnaDev').textContent=''; el('dnaFlags').innerHTML=''; return; }
+      el('dnaTiles').innerHTML=''; el('dnaMom').innerHTML=''; el('dnaDev').textContent=''; el('dnaFlags').innerHTML=''; return; }
     if(!a){ el('dnaMini').textContent=st.err||'reading…'; R.textContent='—'; R.className=''; return; }
     var s1=a.stats1m||{}, s5=a.stats5m||{}, au=a.audit||{};
     var b1=ratio(s1.numBuys||0,s1.numSells||0), b5=ratio(s5.numBuys||0,s5.numSells||0);
@@ -451,7 +481,108 @@
       (a.organicScoreLabel?' · organic score <b>'+a.organicScoreLabel+'</b>':'');
     el('dnaFlags').innerHTML=F.list.map(function(x,i){return '<span class="df '+x[0]+'" data-f="'+i+'">'+x[1]+'</span>'}).join('');
     FL=F.list;
+    momPaint();
     lensRefresh();
+  }
+
+
+  /* ---------- momentum ----------
+     Price change over the last 10s / 30s / 60s from the live tape (each trade
+     carries its fill price; MEV sandwich legs are skipped). 1M falls back to
+     Jupiter's stats1m when the tape doesn't reach back a minute. The tag compares
+     the 10s pace against the 30s pace and checks the dollar flow agrees. */
+  function pxAt(tr,t){ var p=null; for(var i=0;i<tr.length;i++){ if(tr[i].ts<=t) p=tr[i].px; else break; } return p; }
+  function momentum(){
+    var tr=st.pxh||[];
+    var a=st.asset||{}, now=Date.now();
+    var last=tr.length?tr[tr.length-1]:null;
+    var pNow=last?last.px:(+a.usdPrice||null);
+    function chg(sec){
+      if(!pNow||!tr.length||tr[0].ts>now-sec*1000) return null;
+      var p0=pxAt(tr,now-sec*1000); return p0?100*(pNow/p0-1):null; }
+    var d10=chg(10), d30=chg(30), d60=chg(60), src60='tape';
+    if(d60==null&&a.stats1m&&a.stats1m.priceChange!=null){ d60=+a.stats1m.priceChange; src60='jupiter 1m'; }
+    var n30=tr.filter(function(t){return t.ts>now-30000}).length;
+    var quiet=last?(now-last.ts)/1000:null;
+    var pr=pressure();
+    return {d10:d10,d30:d30,d60:d60,src60:src60,n30:n30,quiet:quiet,pNow:pNow,pr:pr,
+            d5m:a.stats5m&&a.stats5m.priceChange!=null?+a.stats5m.priceChange:null};
+  }
+  function momTag(m){
+    if(m.quiet==null||m.quiet>30) return ['QUIET','','No trades in the last 30 seconds. Price is not moving because nobody is trading.'];
+    var d10=m.d10, d30=m.d30;
+    if(d30==null) d30=m.d60!=null?m.d60/2:null;
+    if(d10==null||d30==null) return ['WARMING','','Not enough tape yet to judge the pace. Give it a few seconds.'];
+    var r10=d10, r30=d30/3, flowUp=m.pr?m.pr.p>=0.5:null;
+    if(d30>=3){
+      if(r10>r30&&d10>0) return flowUp===false?['ACCEL?','a','Price is speeding up but more dollars are selling than buying. Buyers may be getting absorbed.']:['ACCEL','g','Rising, and the last 10 seconds are faster than the 30-second pace. Dollar flow agrees.'];
+      if(d10<=0) return ['ROLLING','r','Up over 30 seconds, but the last 10 seconds are flat or down. The push is stalling.'];
+      return ['FADING','a','Still rising, but slower than the 30-second pace.'];
+    }
+    if(d30<=-3){
+      if(r10<r30&&d10<0) return ['DUMPING','r','Falling, and the last 10 seconds are faster than the 30-second pace.'];
+      if(d10>=0) return flowUp?['BASING','a','Down over 30 seconds, but the last 10 seconds are flat or up and buy dollars lead.']:['BASING','a','Down over 30 seconds, but the last 10 seconds are flat or up.'];
+      return ['SLIDING','r','Falling, at a slower pace than the 30-second average.'];
+    }
+    if(d10>=3) return ['POPPING','g','Flat over 30 seconds, then up 3%+ in the last 10.'];
+    if(d10<=-3) return ['DROPPING','r','Flat over 30 seconds, then down 3%+ in the last 10.'];
+    return ['FLAT','','Moving less than 3% over 30 seconds.'];
+  }
+  function momPaint(){
+    var box=el('dnaMom'); if(!box) return;
+    if(!st.mint||MIN){ box.innerHTML=''; return; }
+    var m=momentum();
+    function sg(v){ return v==null?'—':(v>=0?'+':'')+(Math.abs(v)>=100?v.toFixed(0):v.toFixed(1))+'%'; }
+    function cl(v,th){ return v==null?'':v>=th?'g':v<=-th?'r':''; }
+    var px=m.pNow?'price $'+Number(m.pNow).toPrecision(4):'';
+    var T=momTag(m);
+    box.innerHTML=
+      tile('MOM 10S',sg(m.d10),cl(m.d10,2),null,'Price change over the last 10 seconds of trades.',px)+
+      tile('MOM 30S',sg(m.d30),cl(m.d30,3),null,'Price change over the last 30 seconds of trades.',px+(m.n30?' · '+m.n30+' trades in 30s':''))+
+      tile('MOM 1M',sg(m.d60),cl(m.d60,5),null,'Price change over the last minute. From the live tape, or Jupiter 1-minute stats when the tape is short.',
+           (m.src60==='tape'?'from live trades':'from '+m.src60)+(m.d5m!=null?' · 5m '+sg(m.d5m):''))+
+      tile('MOMENTUM',T[0],T[1],null,T[2],
+           (m.pr?'flow '+Math.round(m.pr.p*100)+'% buy $ ('+m.pr.src+')':'')+(m.quiet!=null?' · last trade '+Math.round(m.quiet)+'s ago':''));
+  }
+
+
+  /* ---------- snapshot for the trade journal (2026-12-16) ----------
+     What GENOME shows at the moment of a buy/sell, sent with the order so the
+     trader can save it beside trade_context.jsonl. Only when the panel is on
+     the coin being traded; otherwise null (nothing is better than the wrong
+     coin's numbers). Plain numbers, rounded, no DOM text except flag labels. */
+  function rd(v,d){ return (v==null||isNaN(v))?null:+(+v).toFixed(d==null?2:d); }
+  function snap(mint){
+    if(!mint||st.mint!==mint||!st.asset) return null;
+    try{
+      var a=st.asset, s1=a.stats1m||{}, s5=a.stats5m||{}, au=a.audit||{}, now=Date.now();
+      var vol5=(s5.buyVolume||0)+(s5.sellVolume||0), org5=(s5.buyOrganicVolume||0)+(s5.sellOrganicVolume||0);
+      var m=momentum(), T=momTag(m), F=flags(), pr=m.pr, created=a.createdAt||(a.firstPool&&a.firstPool.createdAt);
+      return {v:1, mint:mint, sym:st.sym||a.symbol||null,
+        tape_age_s:st.lastTx?rd((now-st.lastTx)/1000,1):null,
+        mom_10s:rd(m.d10), mom_30s:rd(m.d30), mom_1m:rd(m.d60), mom_1m_src:m.src60, mom_tag:T[0],
+        trades_30s:m.n30, last_trade_s:rd(m.quiet,1), chg_5m:rd(m.d5m),
+        press_buy_pct:pr?rd(100*pr.p,1):null, press_buy_usd:pr?rd(pr.b,0):null, press_sell_usd:pr?rd(pr.s,0):null, press_src:pr?pr.src:null,
+        buy_1m_pct:rd(ratio(s1.numBuys||0,s1.numSells||0),1), buy_5m_pct:rd(ratio(s5.numBuys||0,s5.numSells||0),1),
+        buys_1m:s1.numBuys||0, sells_1m:s1.numSells||0,
+        flow_1m_usd:rd((s1.buyVolume||0)-(s1.sellVolume||0),0),
+        tx_per_min:rd(((s5.numBuys||0)+(s5.numSells||0))/5,1),
+        organic_pct:vol5>0?rd(100*org5/vol5,1):null, organic_label:a.organicScoreLabel||null,
+        linked_pct:st.linked?rd(st.linked.pct,1):null, linked_wallets:st.linked?st.linked.wallets:null,
+        dev_funded_pct:rd(st.devFunded,1),
+        bundle_pct:au.bundlerStats?rd(au.bundlerStats.holdingPctATH,1):null,
+        top10_pct:rd(au.topHoldersPercentage,1), bots_pct:rd(au.botHoldersPercentage,1),
+        mcap:rd(a.mcap,0), liq:rd(a.liquidity,0),
+        liq_mcap_pct:(a.mcap>0&&a.liquidity!=null)?rd(100*a.liquidity/a.mcap,1):null,
+        price:a.usdPrice!=null?+a.usdPrice:null, curve_pct:rd(a.bondingCurve,1),
+        launchpad:a.launchpad||null, graduated:!!a.graduatedPool,
+        age_s:created?Math.round((now-Date.parse(created))/1000):null,
+        holders:a.holderCount!=null?+a.holderCount:null,
+        traders_5m:s5.numTraders||0, net_buyers_5m:s5.numNetBuyers||0,
+        dev_mints:au.devMints!=null?+au.devMints:null, dev_migrations:au.devMigrations||0,
+        mint_auth_off:au.mintAuthorityDisabled!==false, freeze_auth_off:au.freezeAuthorityDisabled!==false,
+        risk:F.score, flags:F.list.map(function(x){return x[1]}).slice(0,16)};
+    }catch(e){ return null; }
   }
 
   /* ---------- hover zoom ---------- */
@@ -499,7 +630,7 @@
     lensShow(t);
   }
   function lensRefresh(){ if(MX>=0) lensAt(MX,MY); }
-  ['dnaTiles','dnaFlags'].forEach(function(id){
+  ['dnaMom','dnaTiles','dnaFlags'].forEach(function(id){
     el(id).addEventListener('mousemove',function(e){ MX=e.clientX; MY=e.clientY; lensAt(MX,MY); });
     el(id).addEventListener('mouseleave',function(){ MX=MY=-1; lensShow(null); });
   });
@@ -619,7 +750,7 @@
   }
   function select(mint,sym,auto){
     if(mint===st.mint){ if(sym) st.sym=sym; if(!auto) st.auto=false; paint(); return; }
-    st={mint:mint,sym:sym,auto:!!auto,asset:null,holders:null,trades:[],seen:{},mine:st.mine,sync:[],lastTx:0,err:null,linked:null,devFunded:null};
+    st={mint:mint,sym:sym,auto:!!auto,asset:null,holders:null,trades:[],pxh:[],seen:{},mine:st.mine,sync:[],lastTx:0,err:null,linked:null,devFunded:null};
     paint(); timers();
     if(mint){ pullAsset().then(function(){ pullHolders(); }); pullTrades(); }
     kick();
@@ -637,7 +768,8 @@
     // a held coin fills the panel only when nothing was picked by hand
     auto:function(m,s){ if(!st.mint||st.auto) select(m,s,true); },
     mark:function(sig){ if(sig) st.mine[sig]=1; },
-    state:function(){ return st; }
+    state:function(){ return st; },
+    snap:function(m){ return snap(m); }
   };
   size(); paint(); kick();
 })();
@@ -762,8 +894,11 @@ var SOL_RE=/^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 var TOK={mint:null, sym:null, ok:false};
 function buyReady(){ return TOK.ok && (!busy || busyStuck()); }
 function paintBuys(){
+  var locked=(typeof GRD!=='undefined') && GRD.stop && SESS && SESS.lock>Date.now() && sessLive();
   Array.prototype.forEach.call(document.querySelectorAll('.bb'),function(b){
-    b.disabled=!buyReady(); });
+    b.disabled=!buyReady(); b.classList.toggle('locked',!!locked);
+    b.title=locked?'buys locked by the session stop until '+hhmm(SESS.lock):''; });
+  if(typeof armWarnPaint==='function') armWarnPaint();
 }
 /* Preset buy sizes, editable with the small pencil and kept across sessions
    (localStorage, same origin as the dashboard, so a PiP box sees them too).
@@ -890,18 +1025,174 @@ Array.prototype.forEach.call(document.querySelectorAll('#setupRow .fm'),function
     var s=b.getAttribute('data-setup'); SETUP=(SETUP===s?null:s); paintSetup(); });
 });
 
+/* ---------- ASK CLAUDE (12-09) ----------
+   Coin = what GENOME is showing (it follows the CA box, else a clicked holding),
+   falling back to the CA box. Two paths, both read-only:
+   1. POST /api/ask_claude -> ask_claude.jsonl, which the Claude chat watches.
+   2. the same question on the clipboard, to paste into the chat by hand if the
+      chat is not watching (or the trader predates the endpoint). */
+(function(){
+  var b=$('askc'), n=$('askNote'); if(!b) return;
+  var clr=null;
+  function say(t,c){ n.textContent=t; n.style.color=c||'#7a6a63';
+    if(clr) clearTimeout(clr); clr=setTimeout(function(){ n.textContent=''; },9000); }
+  b.onclick=async function(){
+    var st=(window.DNA&&DNA.state&&DNA.state())||{};
+    var mint=st.mint||($('ca').value||'').trim();
+    if(!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) return say('pick a coin first: paste a CA or click a holding','#ffb020');
+    var sym=String(st.sym||((typeof TOK!=='undefined'&&TOK&&TOK.mint===mint)?TOK.sym:'')||'')
+              .replace(/[^A-Za-z0-9$_.-]/g,'').slice(0,16);
+    var txt='Check this coin for me: '+mint+(sym?' ('+sym+')':'');
+    var copied=false, sent=false;
+    try{ await navigator.clipboard.writeText(txt); copied=true; }catch(e){}
+    try{ var r=await jpost('/api/ask_claude',{mint:mint,symbol:sym}); sent=!!(r&&r.ok); }catch(e){}
+    if(sent) say('sent to Claude'+(sym?' ('+sym+')':'')+(copied?', also copied':''),'#38d07f');
+    else if(copied) say('copied: paste it into the Claude chat','#ffb020');
+    else say('could not send or copy','#ff5a5f');
+  };
+})();
+
+
+/* ---------- guardrails + session strip (2026-12-16) ----------
+   His own DON'Ts list, enforced by the box (TRADING_DONTS.md, 12-15 session).
+   All three guardrails are OFF until he turns them on in settings, and none of
+   them can ever block a SELL.
+     one buy per coin: a buy on a coin already held, or bought in the last N s,
+                       needs a second click within 5 s.
+     size cap:         a buy over N% of the wallet needs a second click.
+     session stop:     wallet N% under the session's start value locks buys
+                       for M minutes (needs two settled reads in a row).
+   The session strip is always on in the live book: session P&L, peak, time.
+   A session starts at the first live buy after 30 min with no trades. */
+var GRD=(function(){ var d={one:false,oneSec:60,cap:false,capPct:15,stop:false,stopPct:20,stopMin:60};
+  try{ var g=JSON.parse(localStorage.getItem('t8_guard')||'null'); if(g) for(var k in d) if(g[k]!=null) d[k]=g[k]; }catch(e){}
+  return d; })();
+function grdSave(){ try{ localStorage.setItem('t8_guard',JSON.stringify(GRD)); }catch(e){} }
+var SESS=(function(){ try{ return JSON.parse(localStorage.getItem('t8_sess')||'null'); }catch(e){ return null; } })();
+function sessSave(){ try{ localStorage.setItem('t8_sess',JSON.stringify(SESS)); }catch(e){} }
+var SESS_GAP=30*60*1000, LASTBUY={}, SURE=null;
+function hhmm(t){ return new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false}); }
+function sessLive(){ return BOOK!=='paper' && SRV && SRV.book!=='paper' && SRV.sol_balance!=null; }
+function sessActive(){ return !!(SESS && Date.now()-SESS.last<SESS_GAP); }
+/* Wallet value in SOL: SOL + each position at cost x (1 + PnL), plus any
+   confirmed buy whose row hasn't shown up yet. partial = some position has no
+   cost basis, so the total is a guess and the stop must not act on it. */
+function walletSol(){
+  if(!SRV||SRV.sol_balance==null) return null;
+  var v=+SRV.sol_balance, partial=false, pos=SRV.positions||[];
+  pos.forEach(function(h){ var c=+h.cost_sol;
+    if(!(c>0)){ partial=true; return; }
+    var p=h.pnl_pct; v+=(p==null||isNaN(p))?c:c*Math.max(0,1+p/100); });
+  Object.keys(PENDBUY).forEach(function(m){ var p=PENDBUY[m];
+    if(p&&p.ok&&!pos.some(function(h){return h.mint===m})) v+=+p.sol||0; });
+  return {v:v, partial:partial};
+}
+function sessStart(){
+  if(!sessLive()||sessActive()) return;
+  var w=walletSol();
+  SESS={start:Date.now(), start_sol:w?w.v:null, peak:w?w.v:null, buys:0, last:Date.now(),
+        lock:(SESS&&SESS.lock>Date.now())?SESS.lock:0, low:0};
+  sessSave();
+}
+function sessTouch(isBuy){ if(!sessLive()||!SESS) return; SESS.last=Date.now(); if(isBuy) SESS.buys++; sessSave(); sessPaint(); }
+function sessTick(){
+  if(sessLive() && sessActive()){
+    var w=walletSol();
+    if(w){
+      if(SESS.start_sol==null){ SESS.start_sol=w.v; SESS.peak=w.v; }
+      if(!w.partial && w.v>SESS.peak) SESS.peak=w.v;
+      var dd=SESS.start_sol>0?100*(1-w.v/SESS.start_sol):0;
+      var settled=!w.partial && !Object.keys(PENDBUY).length && !busy;
+      if(GRD.stop && settled && dd>=GRD.stopPct){
+        SESS.low=(SESS.low||0)+1;
+        if(SESS.low>=2 && !(SESS.lock>Date.now())){
+          SESS.lock=Date.now()+GRD.stopMin*60000;
+          log('<b>SESSION STOP</b>: wallet down '+dd.toFixed(0)+'% this session. Buys locked until '+hhmm(SESS.lock)+'. Sells still work.','#ff5a5f');
+          try{ beep('sl'); }catch(e){}
+          paintBuys();
+        }
+      } else SESS.low=0;
+      sessSave();
+    }
+  }
+  sessPaint();
+}
+function sessPaint(){
+  var b=$('sess'); if(!b) return;
+  var locked=GRD.stop && SESS && SESS.lock>Date.now();
+  if(!sessLive() || !(sessActive()||locked)){ b.className=''; b.innerHTML=''; return; }
+  var w=walletSol(), mins=Math.floor((Date.now()-SESS.start)/60000);
+  var g=(w&&SESS.start_sol!=null)?w.v-SESS.start_sol:null;
+  var gp=(g!=null&&SESS.start_sol>0)?100*g/SESS.start_sol:null;
+  var pk=(SESS.peak!=null&&SESS.start_sol!=null)?SESS.peak-SESS.start_sol:0;
+  var warn='', cls='on';
+  if(locked){ warn='BUYS LOCKED until '+hhmm(SESS.lock); cls='on lock'; }
+  else if(pk>=Math.max(0.02,0.03*(SESS.start_sol||0)) && g!=null && g<=pk*0.5){ warn='GAVE BACK HALF, STOP?'; cls='on warn'; }
+  else if(mins>=60){ warn=mins+' MIN IN, TAKE A BREAK'; cls='on warn'; }
+  function sg(v,d){ return (v>=0?'+':'')+v.toFixed(d); }
+  b.className=cls;
+  b.innerHTML='<span>SESSION '+mins+'m</span>'+
+    (g!=null?'<span class="'+(g>=0?'up':'dn')+'">'+(w.partial?'~':'')+sg(g,3)+' ◎'+(gp!=null?' ('+sg(gp,0)+'%)':'')+'</span>':'')+
+    (pk>0?'<span>peak '+sg(pk,3)+'</span>':'')+
+    '<span>'+SESS.buys+' buy'+(SESS.buys===1?'':'s')+'</span>'+
+    '<span class="w">'+warn+'</span>'+
+    '<button id="sessNew" title="start a fresh session count now">NEW</button>';
+  $('sessNew').onclick=function(){ var keep=(SESS&&SESS.lock>Date.now())?SESS.lock:0; SESS=null; sessStart();
+    if(SESS){ SESS.lock=keep; sessSave(); } else if(keep){ SESS={start:Date.now(),start_sol:null,peak:null,buys:0,last:Date.now(),lock:keep,low:0}; sessSave(); }
+    sessPaint(); log('session count restarted','#ffb020'); };
+}
+/* Why this buy needs a second click (or can't happen at all). Live book only. */
+function grdWhy(sol){
+  var r={lock:false,list:[]}; if(!sessLive()) return r;
+  var now=Date.now();
+  if(GRD.stop && SESS && SESS.lock>now){ r.lock=true; return r; }
+  if(GRD.one){
+    var held=(rows||[]).some(function(h){return h.mint===TOK.mint});
+    var recent=LASTBUY[TOK.mint] && now-LASTBUY[TOK.mint]<GRD.oneSec*1000;
+    if(held||recent) r.list.push('already in '+(TOK.sym||'this coin')+(recent&&!held?' (bought '+Math.round((now-LASTBUY[TOK.mint])/1000)+'s ago)':''));
+  }
+  if(GRD.cap){ var w=walletSol();
+    if(w&&w.v>0&&sol>w.v*GRD.capPct/100) r.list.push(sol+' ◎ is '+Math.round(100*sol/w.v)+'% of your wallet (cap '+GRD.capPct+'%)'); }
+  return r;
+}
+function surePaint(){
+  Array.prototype.forEach.call(document.querySelectorAll('.bb'),function(b){
+    var a=parseFloat(b.textContent.replace(/[^0-9.]/g,''));
+    var on=SURE && Date.now()<SURE.until && Math.abs(a-SURE.sol)<1e-9;
+    b.classList.toggle('sure',!!on);
+    if(on) b.textContent='SURE? '+SURE.sol+' ◎'; else if(/^SURE\?/.test(b.textContent)) b.textContent=a+' ◎';
+  });
+}
+function armWarnPaint(){
+  var w=$('armWarn'); if(!w) return;
+  var on=!!(SRV && SRV.ok && !SRV.armed);
+  w.style.display=on?'block':'none';
+  if(on && !w.firstChild) { w.innerHTML='NOT ARMED: TP/SL and the dump guard will not sell for you.<b id="armWarnGo">ARM</b>';
+    $('armWarnGo').onclick=function(){ toggleArm(); }; }
+  Array.prototype.forEach.call(document.querySelectorAll('.bb'),function(b){ b.classList.toggle('unarmed',on); });
+}
+
 async function buy(sol){
   if(!buyReady()) return;
+  var why=grdWhy(sol);
+  if(why.lock){ log('<b>BUYS LOCKED</b> by the session stop until '+hhmm(SESS.lock)+'. Sells still work. Turn SESSION STOP off in settings to override.','#ff5a5f'); return; }
+  if(why.list.length && !(SURE && SURE.sol===sol && SURE.mint===TOK.mint && Date.now()<SURE.until)){
+    SURE={sol:sol, mint:TOK.mint, until:Date.now()+5000};
+    log('<b>CONFIRM</b>: '+esc(why.list.join('; '))+'. Click '+sol+' ◎ again within 5s to buy.','#ffb020');
+    surePaint(); setTimeout(function(){ if(SURE&&Date.now()>=SURE.until){ SURE=null; } surePaint(); },5100); return; }
+  SURE=null; surePaint();
+  sessStart();
   var setup=SETUP;
   var label=(BOOK==='paper'?'PAPER ':'')+'BUY '+sol+' ◎ '+(TOK.sym||'')+
             (setup?' ['+setup.toUpperCase()+']':'');
   setBusy(true); log(label+' — SENDING… ['+mode.toUpperCase()+']','#ffb020');
   try{
     var j=await jpost(ep('/buy'),{mint:TOK.mint,sol:sol,setup:setup,
-                                  slippageBps:slipBps(),feeMode:mode,wait:false});
+                                  slippageBps:slipBps(),feeMode:mode,wait:false,
+                                  genome:(window.DNA&&DNA.snap)?DNA.snap(TOK.mint):null});
     // Sent: the label belongs to THIS trade only. A failed send keeps it, so
     // the retry carries the same label.
-    if(j && j.ok){ SETUP=null; paintSetup(); }
+    if(j && j.ok){ SETUP=null; paintSetup(); LASTBUY[TOK.mint]=Date.now(); sessTouch(true); }
     if(j && j.signature && j.status==='submitted' && TOK.mint){
       PENDBUY[TOK.mint]={sym:TOK.sym||TOK.mint.slice(0,4), sol:sol, ts:Date.now(), sig:j.signature, ok:false};
       render(); }
@@ -1064,7 +1355,7 @@ async function refresh(){
   catch(e){ return fail('trader unreachable — is jup_trader.py still running?'); }
   if(!j||!j.ok) return fail(esc((j&&j.error)||'executor unavailable'));
   SRV=j;
-  paintArm(); paintBook();
+  paintArm(); paintBook(); sessTick();
   // total stays the WALLET total and keeps counting hidden rows — hiding is a
   // display choice, and a total that silently excluded them would be a lie.
   $('tot').textContent=(j.total_usd!=null?'$'+Number(j.total_usd).toFixed(2):'—')+
@@ -1113,6 +1404,7 @@ function paintArm(){
   var live=SRV.armed;
   b.textContent=live?'ARMED':'ARM';
   b.className='fm'+(live?' armed':'');
+  armWarnPaint();
   b.title=live
     ? 'Auto-sell is LIVE. Positions marked AUTO will be sold by the server at their TP/SL without you.'
     : 'Auto-sell is OFF — TP/SL only alerts. Click to let the server sell for you.';
@@ -1323,7 +1615,9 @@ async function sell(h,pct){
   setBusy(true); log(label+' — SENDING… ['+mode.toUpperCase()+']','#ffb020');
   try{
     var j=await jpost(ep('/sell'),{mint:h.mint,pct:pct,slippageBps:slipBps(),
-                                   feeMode:mode,wait:false});
+                                   feeMode:mode,wait:false,
+                                   genome:(window.DNA&&DNA.snap)?DNA.snap(h.mint):null});
+    if(j && j.ok) sessTouch(false);
     report(j,label);
   }catch(e){ clientLog('request_error',label,e,'',(typeof h!=='undefined'&&h&&h.mint)||TOK.mint); var x=explainErr(e); log(label+' <b style="color:#ff5a5f">ERROR</b> — '+esc(x.t)+(x.hint?' <span style="color:#7a6a63">('+esc(x.hint)+')</span>':''),'#ff5a5f'); }
   finally{ setBusy(false); }
@@ -1545,6 +1839,18 @@ function cogOpen(){
       'Your own sells never trip it. Replayed on your last 110 trades, 15% / 30s sold 38 times and came out about +0.3 SOL ahead of your real exits. '+
       'A rug that dumps in one second is over before anything can sell.'+
       (C.dump_on==null?' <span class="dn">Trader restart needed before this works.</span>':'')+'</div>'+
+    '<h1 style="margin-top:12px">GUARDRAILS <span style="color:#7a6a63">(this box only, sells never blocked)</span></h1>'+
+    '<div class="ovrow"><span class="lbl" title="a buy on a coin you already hold, or bought in the last N seconds, needs a second click">ONE PER COIN</span>'+
+      '<button class="fm'+(GRD.one?' on':'')+'" id="gOne">'+(GRD.one?'ON':'OFF')+'</button>'+
+      '<span style="flex:1"></span><span class="lbl">confirm if held or bought in last</span><input class="gd" id="gOneSec" value="'+GRD.oneSec+'"><span class="lbl">s</span></div>'+
+    '<div class="ovrow"><span class="lbl" title="a single buy over this share of your wallet needs a second click">SIZE CAP</span>'+
+      '<button class="fm'+(GRD.cap?' on':'')+'" id="gCap">'+(GRD.cap?'ON':'OFF')+'</button>'+
+      '<span style="flex:1"></span><span class="lbl">confirm buys over</span><input class="gd" id="gCapPct" value="'+GRD.capPct+'"><span class="lbl">% of wallet</span></div>'+
+    '<div class="ovrow"><span class="lbl" title="when the wallet is this far under where the session started, buys lock">SESSION STOP</span>'+
+      '<button class="fm'+(GRD.stop?' on':'')+'" id="gStop">'+(GRD.stop?'ON':'OFF')+'</button>'+
+      '<span style="flex:1"></span><span class="lbl">lock buys at -</span><input class="gd" id="gStopPct" value="'+GRD.stopPct+'"><span class="lbl">% for</span><input class="gd" id="gStopMin" value="'+GRD.stopMin+'"><span class="lbl">min</span></div>'+
+    '<div class="ovnote" style="margin:0 0 8px">From your DON&#39;Ts list: stacked buys on one coin are how a good session turns. A session starts at your first buy after 30 min with no trades. '+
+      'Turning SESSION STOP off lifts a lock.'+(SESS&&SESS.lock>Date.now()&&GRD.stop?' <span class="dn">Locked until '+hhmm(SESS.lock)+'.</span>':'')+'</div>'+
     '<div class="ovrow"><span class="lbl">SOUND</span><button class="fm'+(SOUND?' on':'')+'" id="sSnd">'+(SOUND?'ON':'OFF')+'</button></div>'+
     '<div class="ovrow"><span class="lbl" title="brighten dim labels and numbers; 100% = original">TEXT BRIGHT</span><input type="range" class="opa" id="sTb" min="60" max="200" step="10" value="'+TB+'" style="flex:1;width:auto;accent-color:#ff8a5c">'+
       '<span class="lbl" id="sTbV" style="min-width:34px;text-align:right">'+TB+'%</span></div>'+
@@ -1603,7 +1909,15 @@ function cogOpen(){
   $('sDump').onclick=function(){ var on=this.className.indexOf(' on')<0;
     this.textContent=on?'ON':'OFF'; this.className='fm'+(on?' on':''); commit();
     log('dump guard '+(on?'ON':'OFF')+(on&&!SRV.armed?' (needs ARM to sell)':''),'#ffb020'); };
-  Array.prototype.forEach.call(ov.querySelectorAll('input:not(.opa)'),function(i){
+  [['gOne','one','one buy per coin'],['gCap','cap','size cap'],['gStop','stop','session stop']].forEach(function(x){
+    $(x[0]).onclick=function(){ GRD[x[1]]=!GRD[x[1]]; grdSave();
+      this.textContent=GRD[x[1]]?'ON':'OFF'; this.className='fm'+(GRD[x[1]]?' on':'');
+      log('guardrail: '+x[2]+' '+(GRD[x[1]]?'ON':'OFF'),'#ffb020'); paintBuys(); sessPaint(); }; });
+  [['gOneSec','oneSec',5,3600],['gCapPct','capPct',1,100],['gStopPct','stopPct',1,90],['gStopMin','stopMin',1,1440]].forEach(function(x){
+    $(x[0]).addEventListener('change',function(){ var v=parseFloat(this.value);
+      if(isNaN(v)){ this.value=GRD[x[1]]; return; } v=Math.min(x[3],Math.max(x[2],Math.abs(v)));
+      GRD[x[1]]=v; this.value=v; grdSave(); sessPaint(); }); });
+  Array.prototype.forEach.call(ov.querySelectorAll('input:not(.opa):not(.gd)'),function(i){
     i.addEventListener('change',commit); });
   $('sTb').addEventListener('input',function(){
     TB=parseInt(this.value,10); $('sTbV').textContent=TB+'%'; tbApply();

@@ -36,6 +36,7 @@ import tpsl as _tpsl_mod        # server-side TP/SL executor for the pop-out box
 import chainpx as _chainpx_mod  # on-chain pump.fun curve prices for TP/SL triggers
 import paper as _paper_mod      # simulated book for the pop-out box (its own journal)
 import trade_context as _ctx_mod   # records WHY a trade happened (see its header)
+import genome_log as _genome_mod   # what the popout's GENOME panel showed at each order
 
 # Decision-context recorder. Built in main(); None-safe everywhere because the
 # journal hook fires long before and after it exists.
@@ -4777,6 +4778,7 @@ def api_paper_buy():
         res = PAPER.buy(mint, d.get("sol"),
                         int(d.get("slippageBps", SLIPPAGE_BPS)),
                         d.get("feeMode") or "mev")
+        _genome_mod.log(_append_jsonl, GENOME_PATH, "buy", d, res, book="paper")
         # Same reason the live journal hook calls this: a new position must be
         # visible to its executor within a second, not at the next 60s sweep.
         try:
@@ -4800,6 +4802,7 @@ def api_paper_sell():
                          int(d.get("slippageBps", SLIPPAGE_BPS)),
                          d.get("feeMode") or "mev",
                          default_slippage_bps=SLIPPAGE_BPS)
+        _genome_mod.log(_append_jsonl, GENOME_PATH, "sell", d, res, book="paper")
         try:
             PAPER_TPSL.refresh_holdings("post-fill")
         except Exception:
@@ -5797,6 +5800,8 @@ def api_buy():
 # orders.jsonl records every buy/sell REQUEST and how it ended, plus errors the
 # popout itself hit (POSTed to /api/clientlog).
 ORDERS_PATH = os.path.join(HERE, "orders.jsonl")
+# genome.jsonl: the popout GENOME snapshot sent with each buy/sell (2026-12-16).
+GENOME_PATH = os.path.join(HERE, "genome.jsonl")
 
 
 def _order_log(kind, req=None, ok=None, res=None, error=None, t0=None, **extra):
@@ -5822,6 +5827,8 @@ def _order_log(kind, req=None, ok=None, res=None, error=None, t0=None, **extra):
         _append_jsonl(ORDERS_PATH, row)
     except Exception:
         pass
+    if kind in ("buy", "sell"):
+        _genome_mod.log(_append_jsonl, GENOME_PATH, kind, req, res)
 
 
 SETUPS = ("pullback", "breakout")
